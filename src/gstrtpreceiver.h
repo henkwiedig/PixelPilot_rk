@@ -250,6 +250,15 @@ private:
     GstPad* m_dvr_tee_video_pad = nullptr;
     GstElement* m_dvr_raw_appsrc = nullptr; // frame-shm: the raw recorder's input
     std::mutex m_dvr_raw_src_mutex;         // guards it: pushed from the ring thread
+    // Frames the raw recorder's input queue (dvr_vq) dropped because the
+    // disk fell behind: counted on its "overrun" signal, logged by dvr_tick.
+    static void dvr_raw_overrun(GstElement* queue, gpointer self);
+    void dvr_log_raw_drops(bool final);
+    std::atomic<uint64_t> m_dvr_raw_dropped{0};
+    uint64_t m_dvr_raw_dropped_logged = 0;
+    uint64_t m_dvr_raw_drop_log_ms = 0;
+    guint m_dvr_queue_bytes = 0;            // dvr_vq's size for this recording
+    bool m_dvr_queue_frames = false;        // it holds whole frames (frame-shm), not RTP packets
     std::unique_ptr<std::thread> m_dvr_thread; // frame-shm: DVR start/stop, bus; never the ring thread
     // frame-shm: the ring reader hands entries to the decoder's feed thread
     // through this queue, so a decoder that stops taking input for a moment

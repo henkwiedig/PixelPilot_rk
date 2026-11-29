@@ -6,6 +6,7 @@
 #include "gstrtpreceiver.h"
 #include "dvr_cache.h"
 #include "live_backlog.h"
+#include "mem_info.h"
 #include "gst/gstparse.h"
 #include "gst/gstpipeline.h"
 #include "gst/net/gstnetaddressmeta.h"
@@ -1637,7 +1638,7 @@ void GstRtpReceiver::dvr_push_raw(const std::shared_ptr<std::vector<uint8_t>>& a
     GstBuffer* buf = gst_buffer_new_wrapped_full(
         GST_MEMORY_FLAG_READONLY, au->data(), au->size(), 0, au->size(), keep,
         [](gpointer p) { delete static_cast<std::shared_ptr<std::vector<uint8_t>>*>(p); });
-    gst_app_src_push_buffer(GST_APP_SRC(m_dvr_raw_appsrc), buf); // takes the buffer; a full queue drops
+    gst_app_src_push_buffer(GST_APP_SRC(m_dvr_raw_appsrc), buf); // takes the buffer; dvr_vq behind it drops the oldest when full
 }
 
 // The H.265 NAL unit type of the NAL at d (start code included).
@@ -2773,11 +2774,23 @@ static void dvr_set_fragmented_mux(GstElement* sms) {
 // landing on one shows the intra-refresh wave for a few frames.
 static constexpr GstClockTime kDvrSyntheticGopNs = GST_SECOND / 2;
 static constexpr guint kDvrSyntheticGopFrames = 60;   // when buffers carry no timestamp
-// Raw record branch input queue: ~0.5 s of a 22 Mbit/s stream. Closing a file and opening
-// the next takes splitmuxsink ~3 s on the VR04 (cold code pages come back through squashfs),
-// during which it queues the live input; this bounds what piles up on top of the 2 GOPs it
-// holds itself, and a stalled disk drops the oldest packets instead of eating the board's memory.
-static constexpr guint kDvrQueueBytes = 1500000;
+// Raw record branch input queue. It absorbs the times the disk takes nothing: an SD card
+// write stall while two recordings go to it, and splitmuxsink closing a file and opening
+// the next (~3 s on the VR04, cold code pages come back through squashfs). When it is full
+// the oldest frames go, and the raw file then shows the damage until the next keyframe:
+// 1.5 MB (~0.5 s at 22 Mbit/s) lost 29 frames on a VR04 in flight (2026-11-29, 19 s of
+// smear in the file with a 34 s GOP) and up to 88 on a VRX Pro (2026-11-27), the live
+// picture and the re-encoded file untouched. An eighth of MemAvailable at the start,
+// within these bounds: the VR04 (~41-48 MB) gets the minimum, ~2.2 s at 22 Mbit/s and twice
+// that at the P1's usual ~11, and stays far from the memory guard's 16 MB (main.cpp).
+static constexpr guint kDvrQueueMinBytes = 6 * 1024 * 1024;
+static constexpr guint kDvrQueueMaxBytes = 16 * 1024 * 1024;
+
+static guint dvr_queue_bytes() {
+    const long kb = mem_available_kb();
+    const uint64_t eighth = kb > 0 ? (uint64_t)kb * 1024 / 8 : 0;
+    return (guint)std::clamp<uint64_t>(eighth, kDvrQueueMinBytes, kDvrQueueMaxBytes);
+}
 
 struct DvrGopState {
     GstClockTime base_pts = GST_CLOCK_TIME_NONE;      // first buffer seen
@@ -2886,6 +2899,8 @@ void GstRtpReceiver::dvr_tick() {
         dvr_add_record_bin();
     } else if (!want && active) {
         dvr_remove_record_bin();
+    } else if (active) {
+        dvr_log_raw_drops(false);
     }
     dvr_reenc_tick();
 }
@@ -2932,7 +2947,8 @@ void GstRtpReceiver::dvr_add_record_bin() {
     std::stringstream ss;
     if (from_ring)
         ss << "appsrc name=dvr_raw_src is-live=true do-timestamp=true format=time ! ";
-    ss << "queue name=dvr_vq max-size-buffers=0 max-size-bytes=" << kDvrQueueBytes
+    m_dvr_queue_bytes = dvr_queue_bytes();
+    ss << "queue name=dvr_vq max-size-buffers=0 max-size-bytes=" << m_dvr_queue_bytes
        << " max-size-time=0 leaky=downstream ! ";
     if (!from_ring)
         ss << pipeline::gst_rtp_video_caps_fields(m_video_codec) << " ! "
@@ -2982,6 +2998,16 @@ void GstRtpReceiver::dvr_add_record_bin() {
             gst_object_unref(sp);
         }
         gst_object_unref(vparse);
+    }
+
+    // Count what the input queue drops when the disk falls behind (dvr_log_raw_drops).
+    m_dvr_raw_dropped.store(0, std::memory_order_relaxed);
+    m_dvr_raw_dropped_logged = 0;
+    m_dvr_raw_drop_log_ms = 0;
+    m_dvr_queue_frames = from_ring;
+    if (GstElement* vq = gst_bin_get_by_name(GST_BIN(bin), "dvr_vq")) {
+        g_signal_connect(vq, "overrun", G_CALLBACK(&GstRtpReceiver::dvr_raw_overrun), this);
+        gst_object_unref(vq);
     }
 
     // Payload-type demux for the record branch when audio is muxed into the flow.
@@ -3037,10 +3063,10 @@ void GstRtpReceiver::dvr_add_record_bin() {
     }
     m_dvr_rec_bin = bin;
     m_dvr_active.store(true, std::memory_order_relaxed);
-    spdlog::info("[DVR] recording -> {}.mp4 (video={}, audio={}, split={}MB; started in {} ms, {} of them "
-                 "for the file name)",
+    spdlog::info("[DVR] recording -> {}.mp4 (video={}, audio={}, split={}MB, queue {:.1f} MB; started in {} ms, "
+                 "{} of them for the file name)",
                  base, h265 ? "H.265" : "H.264", audio ? "opus" : "none",
-                 max_bytes / 1000000, ms_since(t_start), path_ms);
+                 max_bytes / 1000000, m_dvr_queue_bytes / (1024.0 * 1024.0), ms_since(t_start), path_ms);
 
     // Ask the air side for a keyframe so the first fragment opens promptly
     // (splitmuxsink starts a file only on a keyframe boundary).
@@ -3092,6 +3118,32 @@ void GstRtpReceiver::dvr_remove_record_bin() {
     m_dvr_rec_bin = nullptr;
     m_dvr_active.store(false, std::memory_order_relaxed);
     spdlog::info("[DVR] recording stopped");
+    dvr_log_raw_drops(true);
+}
+
+// Emitted by dvr_vq, on the thread pushing into it, each time it is full; with
+// leaky=downstream it then drops its oldest buffer. Just count.
+void GstRtpReceiver::dvr_raw_overrun(GstElement*, gpointer self) {
+    static_cast<GstRtpReceiver*>(self)->m_dvr_raw_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The drops were silent: the raw file just skipped ahead and showed the damage
+// until the next keyframe. New drops at most every 5 s, the total at the end.
+void GstRtpReceiver::dvr_log_raw_drops(bool final) {
+    const uint64_t n = m_dvr_raw_dropped.load(std::memory_order_relaxed);
+    const char* unit = m_dvr_queue_frames ? "frames" : "RTP packets";
+    if (final) {
+        if (n)
+            spdlog::warn("[DVR] raw file: {} {} dropped in this recording, the disk fell behind", n, unit);
+        return;
+    }
+    const uint64_t now = now_ms();
+    if (n == m_dvr_raw_dropped_logged || now - m_dvr_raw_drop_log_ms < 5000)
+        return;
+    spdlog::warn("[DVR] raw file: {} {} dropped, the disk fell behind ({:.1f} MB were waiting)",
+                 n - m_dvr_raw_dropped_logged, unit, m_dvr_queue_bytes / (1024.0 * 1024.0));
+    m_dvr_raw_dropped_logged = n;
+    m_dvr_raw_drop_log_ms = now;
 }
 
 // --- Re-encode record branch (appsrc video + Opus) --------------------------
