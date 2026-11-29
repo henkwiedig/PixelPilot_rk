@@ -212,6 +212,13 @@ namespace {
     // GDR-only stream, and the air may drop the stream-up requests while it
     // thinks the link is congested (it holds that for 1.5 s).
     static constexpr uint64_t kNoPictureRetryMs = 2000;
+    // Frames lost and no IDR received since: ask again at this interval
+    // (counted from the last gap request) until one arrives. Asking once
+    // wasn't enough: a second loss inside kRtpGapCooldownMs got no request,
+    // a request the air dropped wasn't repeated, and without intra refresh
+    // the picture stayed broken until the next scheduled keyframe (34 s in
+    // flight 2026-11-28). Stock does the same, every ~0.5-1 s.
+    static constexpr uint64_t kLossRetryMs = 500;
     static constexpr uint64_t kRtpSeqResetMs = 1000;
 
     // Number of consecutive RTP packets that must classify as the *other* codec
@@ -273,10 +280,20 @@ namespace {
     static std::atomic<bool> g_idr_enabled{true};
     static std::atomic<bool> g_stream_idr_pending{false};
     static std::atomic<bool> g_record_idr_pending{false};
+    // Frames were lost and no IDR has arrived since (see kLossRetryMs).
+    static std::atomic<bool> g_loss_idr_pending{false};
+    static std::atomic<uint64_t> g_loss_idr_since_ms{0}; // first loss of the episode
 
     static uint64_t now_ms() {
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
         return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+    }
+
+    // Called in stream order, ahead of the frames behind the gap, so an IDR
+    // queued in front of the gap can't count as its repair.
+    static void mark_loss_pending() {
+        if (!g_loss_idr_pending.exchange(true, std::memory_order_relaxed))
+            g_loss_idr_since_ms.store(now_ms(), std::memory_order_relaxed);
     }
 
     // True if Opus is flowing right now (a packet seen very recently). Recording
@@ -608,10 +625,13 @@ namespace {
             return;
         }
 
+        // Ahead of depay/parse rather than in stream order like the
+        // frame-shm path (an IDR already in the parser could count).
+        mark_loss_pending();
         const uint64_t now = now_ms();
         const uint64_t last = g_last_rtp_gap_idr_ms.load(std::memory_order_relaxed);
         if (last && (now - last) < kRtpGapCooldownMs) {
-            return;
+            return; // the retry in tick_stream_presence() asks again
         }
 
         g_last_rtp_gap_idr_ms.store(now, std::memory_order_relaxed);
@@ -620,7 +640,9 @@ namespace {
     }
 
     // The frame-shm ring's counterpart of an RTP gap: rx marked an entry
-    // DISCONT (frames or parts missing in front of it). Same cooldown.
+    // DISCONT (frames or parts missing in front of it). Same cooldown; the
+    // feed thread marks the loss pending (on_frame_shm_entry), in stream
+    // order, and tick_stream_presence() asks again until an IDR arrives.
     static void maybe_request_idr_for_discont() {
         if (!g_idr_enabled.load(std::memory_order_relaxed) || !g_stream_up.load(std::memory_order_relaxed)) {
             return;
@@ -819,7 +841,8 @@ namespace {
         }
 
         if (!g_stream_idr_pending.load(std::memory_order_relaxed) &&
-            !g_record_idr_pending.load(std::memory_order_relaxed)) {
+            !g_record_idr_pending.load(std::memory_order_relaxed) &&
+            !g_loss_idr_pending.load(std::memory_order_relaxed)) {
             return;
         }
 
@@ -827,6 +850,10 @@ namespace {
             return;
         }
 
+        if (g_loss_idr_pending.exchange(false, std::memory_order_relaxed)) {
+            spdlog::info("[IDR] Loss repaired (IDR {} ms after the first lost frame)",
+                         now_ms() - g_loss_idr_since_ms.load(std::memory_order_relaxed));
+        }
         if (g_stream_idr_pending.exchange(false, std::memory_order_relaxed)) {
             spdlog::info("[IDR] Stream refresh confirmed (IDR received)");
         }
@@ -1004,6 +1031,24 @@ namespace {
         }
     }
 
+    // See kLossRetryMs. Shares the gap requests' timestamp, so an immediate
+    // request and the retries stay at least kLossRetryMs apart.
+    static void maybe_retry_loss_idr(uint64_t now) {
+        if (!g_idr_enabled.load(std::memory_order_relaxed) ||
+            !g_stream_up.load(std::memory_order_relaxed) ||
+            !g_loss_idr_pending.load(std::memory_order_relaxed)) {
+            return;
+        }
+        const uint64_t last = g_last_rtp_gap_idr_ms.load(std::memory_order_relaxed);
+        if (last && now >= last && (now - last) < kLossRetryMs) {
+            return;
+        }
+        g_last_rtp_gap_idr_ms.store(now, std::memory_order_relaxed);
+        spdlog::info("[IDR] No IDR {} ms after the first lost frame -> request again",
+                     now - g_loss_idr_since_ms.load(std::memory_order_relaxed));
+        request_idr_bursts("loss-retry", 1, false);
+    }
+
     static void tick_stream_presence() {
         if (!g_idr_enabled.load(std::memory_order_relaxed)) {
             return;
@@ -1030,6 +1075,7 @@ namespace {
         }
 
         maybe_request_decode_stall(now);
+        maybe_retry_loss_idr(now);
     }
 
     static void reset_stream_tracking() {
@@ -1040,6 +1086,7 @@ namespace {
         g_last_rtp_seq_valid.store(false, std::memory_order_relaxed);
         g_last_rtp_seq_ms.store(0, std::memory_order_relaxed);
         g_stream_idr_pending.store(false, std::memory_order_relaxed);
+        g_loss_idr_pending.store(false, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(g_last_hop_mutex);
         g_last_hop_ip.clear();
     }
@@ -1610,8 +1657,11 @@ void GstRtpReceiver::on_frame_shm_entry(const uint8_t* slot, uint32_t len, std::
     const uint32_t n = len - VENC_FRAME_META_SIZE;
     const bool partial = (m.flags & VENC_FRAME_FLAG_PARTIAL) != 0;
 
-    if (m.flags & VENC_FRAME_FLAG_DISCONT)
+    if (m.flags & VENC_FRAME_FLAG_DISCONT) {
         au.clear(); // a picture cut short in front of this one is of no use
+        if (g_stream_up.load(std::memory_order_relaxed))
+            mark_loss_pending(); // until an IDR from here on (kLossRetryMs)
+    }
     if (skip) { // attached mid access unit: from the next one on
         if (!partial)
             skip = false;
