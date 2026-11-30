@@ -468,8 +468,13 @@ static const colmenu_item_t wb_video_items[] = {
      * bitrate closes (waybeam video0.stripBalance); evens out the seam at
      * the cost of latency, so for trying out only. n/a on other air units. */
     { .kind=COLMENU_DROPDOWN, .label="Strip Balance (%)", .param="video_strip_balance", .dev_only=true },
+    /* P1 (AR9311): how the resilience preset's intra refresh renews the
+     * picture (waybeam video0.refreshStyle): classic = the firmware's band of
+     * intra rows, rows / scattered = the wave5 refresh map, finer coded and
+     * clean after one pass. For test flights; n/a on other air units. */
+    { .kind=COLMENU_DROPDOWN, .label="Refresh Style", .param="video_refresh_style", .dev_only=true },
 };
-static const colmenu_page_t wb_video_page = { "Video", "air", "waybeam", wb_video_items, 3 };
+static const colmenu_page_t wb_video_page = { "Video", "air", "waybeam", wb_video_items, 4 };
 static const colmenu_item_t wb_audio_items[] = {
     { .kind=COLMENU_SWITCH, .label="Enabled", .param="audio_enabled" },
 };
