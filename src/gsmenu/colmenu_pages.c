@@ -473,8 +473,13 @@ static const colmenu_item_t wb_video_items[] = {
      * intra rows, rows / scattered = the wave5 refresh map, finer coded and
      * clean after one pass. For test flights; n/a on other air units. */
     { .kind=COLMENU_DROPDOWN, .label="Refresh Style", .param="video_refresh_style", .dev_only=true },
+    /* Focus mode: below the air's tx -F rate the centre keeps more detail
+     * than the edges (waybeam fpv.roi*, switched on and off by the tx).
+     * Off sets its strength, fpv.roiQp, to 0. P1 and Ascent; a P1 without
+     * the wave5 focus offsets refuses the switch. */
+    { .kind=COLMENU_SWITCH, .label="Focus Mode", .param="video_focus", .dev_only=true },
 };
-static const colmenu_page_t wb_video_page = { "Video", "air", "waybeam", wb_video_items, 4 };
+static const colmenu_page_t wb_video_page = { "Video", "air", "waybeam", wb_video_items, 5 };
 static const colmenu_item_t wb_audio_items[] = {
     { .kind=COLMENU_SWITCH, .label="Enabled", .param="audio_enabled" },
 };
