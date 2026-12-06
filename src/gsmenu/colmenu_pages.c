@@ -478,8 +478,15 @@ static const colmenu_item_t wb_video_items[] = {
      * Off sets its strength, fpv.roiQp, to 0. P1 and Ascent; a P1 without
      * the wave5 focus offsets refuses the switch. */
     { .kind=COLMENU_SWITCH, .label="Focus Mode", .param="video_focus", .dev_only=true },
+    /* PC video: the air unit sends the picture of a computer on its USB port
+     * in place of its camera's (ar8030-netfeed; gsmenu.sh runs the air's
+     * "netfeed-video on|off" over ssh). The camera's encoder is stopped
+     * meanwhile, so the other rows of the Camera pages show their fallback
+     * values and set nothing until it is off again. Not saved: a reboot of the air unit
+     * brings the camera back. An air unit without it refuses the switch. */
+    { .kind=COLMENU_SWITCH, .label="PC Video Input", .param="video_pc_input", .dev_only=true },
 };
-static const colmenu_page_t wb_video_page = { "Video", "air", "waybeam", wb_video_items, 5 };
+static const colmenu_page_t wb_video_page = { "Video", "air", "waybeam", wb_video_items, 6 };
 static const colmenu_item_t wb_audio_items[] = {
     { .kind=COLMENU_SWITCH, .label="Enabled", .param="audio_enabled" },
 };
