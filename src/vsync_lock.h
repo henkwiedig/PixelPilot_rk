@@ -51,6 +51,15 @@
 // or the frames would wait longer than the decoder's spare buffers last: then
 // it drops by whole refreshes at once, which keeps the phase (vsync_lock.cpp).
 //
+// Where the display path can't take a step in the refresh rate, the trim
+// moves at most slew_ppm per refresh (--vsync-lock-slew). The P1 HD VRX's
+// HDMI (LT9611EX, MIPI DSI to HDMI) follows the trim, an offset held is
+// fine, but on the bench sink (an HDMI capture stick) a step of 20 ppm
+// already shifts the picture sideways for a moment and 400 ppm (a step the
+// lock took every 0.5 s) loses it altogether; 1 ppm per refresh is clean.
+// The controller then aims at the phase no faster than that slew can stop
+// it (vsync_lock.cpp).
+//
 // The capture timestamps come mapped onto this clock by the receiver's
 // clock sync, and that mapping steps whenever the sync moves to another
 // probe: by a millisecond or so on the bench, more over the AR8030 in
@@ -65,9 +74,10 @@ public:
 	// frames should be ready. spread_quantile, spread_window_s,
 	// max_margin_ms: the share of the frames the target latency waits for,
 	// over how long, and its limit; extra_ms: a fixed wait on top (see above).
+	// slew_ppm: most the trim moves per refresh, 0: no limit.
 	void init(int drm_fd, uint32_t crtc_index, double period_us, uint32_t clock_khz, unsigned guard_us,
 	          double spread_quantile = 0.998, double spread_window_s = 10, double max_margin_ms = 16,
-	          double extra_ms = 0);
+	          double extra_ms = 0, double slew_ppm = 0);
 	// Any thread, any time: a new quantile, margin limit and extra wait (the menu).
 	void set_spread(double spread_quantile, double max_margin_ms, double extra_ms);
 	// Smoothness level -> quantile, margin limit and extra wait, 0 (least
@@ -109,7 +119,8 @@ public:
 	// Waits for the next vblank when there is nothing to commit, so the
 	// vblank timeline stays fresh. false: no vblank (CRTC off).
 	bool wait_vblank();
-	// Runs the controller and publishes the facts, every kTickUs.
+	// Once per refresh: moves the trim (slew_ppm), and every kTickUs runs
+	// the controller and publishes the facts.
 	void tick(uint64_t now_us);
 
 	double period_us() const { return period_us_; }
@@ -138,8 +149,10 @@ private:
 	static const uint64_t kWindowUs = 2000000;
 	static const int kRateTicks = 20;  // drops and misses per second over ~10 s
 
-	void set_ppm(int ppm);
-	bool write_knob(int ppm);
+	void set_ppm(double ppm);
+	void slew();
+	bool write_knob(double ppm);
+	bool read_knob(double *ppm);
 	void update_margin();
 	uint64_t stable_capture(uint64_t capture_us, uint64_t t_us);
 	bool vblank_known() const { return last_vbl_us_ != 0; }
@@ -205,8 +218,11 @@ private:
 	TickCounts rate_ticks_[kRateTicks] = {};
 	int rate_next_ = 0;
 
-	// Controller.
-	int ppm_ = 0;
+	// Controller. ppm_: the trim on the knob; cmd_ppm_: where the controller
+	// wants it, which the slew moves ppm_ to (without a slew limit the same).
+	double ppm_ = 0;
+	double cmd_ppm_ = 0;
+	double slew_ppm_ = 0;
 	double ff_ppm_ = 0;
 	bool ff_valid_ = false;
 	double integ_ppm_ = 0;

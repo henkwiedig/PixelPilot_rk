@@ -32,6 +32,24 @@ static const int kMaxPpm = 1000;   // the kernel knob's range
 // per write instead.
 static const int kPclkStepPpm = 400;
 
+// With a slew limit (slew_ppm per refresh) the trim takes seconds to come
+// back from where a P loop would send it, and the phase overshoots by as
+// much: at 1 ppm per refresh (60 ppm/s), 1000 ppm held while closing an 8 ms
+// error carries on another 8 ms while it slews back. So the correction on
+// top of the feed-forward is capped at the trim the slew can still bring
+// back before the phase reaches its target, v = sqrt(2 a e) (a = the slew in
+// ms/s^2, e the error in ms), times kBrake for the loop's own lag (0.5 s
+// ticks). Under ~1.5 ms of error that cap lies above the P term (Kp 200 at
+// 1 ms = 200 ppm, the cap 240), so a locked loop runs as without the limit.
+static const double kBrake = 0.7;
+// The falling target's slope goes into the trim as feed-forward; with a
+// slew limit at most what the slew covers in this many seconds, so starting
+// and stopping that fall moves the trim smoothly.
+static const double kSlewFallS = 4;
+// A knob reading this far from the trim we set: a modeset put it back on
+// nominal behind our back.
+static const double kKnobResyncPpm = 5;
+
 // The median frame is held this far ahead of the late ones: spread_quantile_
 // of the deviations from the median, kDefaultMarginUs until there are enough.
 static const unsigned kDefaultMarginUs = 6000;
@@ -149,11 +167,13 @@ static uint64_t monotonic_us() {
 }
 
 void VsyncLock::init(int drm_fd, uint32_t crtc_index, double period_us, uint32_t clock_khz, unsigned guard_us,
-                     double spread_quantile, double spread_window_s, double max_margin_ms, double extra_ms) {
+                     double spread_quantile, double spread_window_s, double max_margin_ms, double extra_ms,
+                     double slew_ppm) {
 	drm_fd_ = drm_fd;
 	crtc_index_ = crtc_index;
 	nominal_period_us_ = period_us_ = period_us;
 	guard_us_ = guard_us;
+	slew_ppm_ = std::max(0.0, slew_ppm);
 	spread_quantile_.store(spread_quantile);
 	max_margin_us_.store(max_margin_ms * 1000);
 	extra_us_.store(extra_ms * 1000);
@@ -174,7 +194,8 @@ void VsyncLock::init(int drm_fd, uint32_t crtc_index, double period_us, uint32_t
 		if (knob_fd_ < 0 && clock_khz) {
 			snprintf(pclk_path, sizeof(pclk_path), "/sys/dev/char/%u:%u/device/pclk_hz",
 			         major(st.st_rdev), minor(st.st_rdev));
-			knob_fd_ = open(pclk_path, O_WRONLY | O_CLOEXEC);
+			// Read back too: the slew starts from where a modeset left it.
+			knob_fd_ = open(pclk_path, O_RDWR | O_CLOEXEC);
 			if (knob_fd_ >= 0) {
 				knob_nominal_hz_ = (uint64_t)clock_khz * 1000;
 				snprintf(path, sizeof(path), "%s", pclk_path);
@@ -193,6 +214,8 @@ void VsyncLock::init(int drm_fd, uint32_t crtc_index, double period_us, uint32_t
 	             "(over {} frames, margin up to {:.0f} ms, {:.0f} ms extra)",
 	             period_us, path, spread_quantile_.load() * 100, deviations_.size(), max_margin_us_.load() / 1000,
 	             extra_us_.load() / 1000);
+	if (slew_ppm_ > 0)
+		spdlog::info("vsync lock: the trim moves at most {:g} ppm per refresh", slew_ppm_);
 	// A previous run may have left a trim behind.
 	write_knob(0);
 }
@@ -210,33 +233,72 @@ void VsyncLock::shutdown() {
 	knob_fd_ = -1;
 }
 
-bool VsyncLock::write_knob(int ppm) {
+// vsync_adjust takes whole ppm; pclk_hz Hz (0.007 ppm at 148.5 MHz).
+bool VsyncLock::write_knob(double ppm) {
 	char buf[24];
 	const int n = knob_nominal_hz_ ?
-		snprintf(buf, sizeof(buf), "%llu\n",
-		         (unsigned long long)((int64_t)knob_nominal_hz_ + (int64_t)knob_nominal_hz_ * ppm / 1000000)) :
-		snprintf(buf, sizeof(buf), "%d\n", ppm);
-	if (write(knob_fd_, buf, n) != n)
+		snprintf(buf, sizeof(buf), "%lld\n", (long long)std::llround(knob_nominal_hz_ * (1 + ppm / 1e6))) :
+		snprintf(buf, sizeof(buf), "%ld\n", std::lround(ppm));
+	if (write(knob_fd_, buf, n) != n) {
+		static uint64_t last_warn_us = 0;
+		const uint64_t now = monotonic_us();
+		if (now - last_warn_us > 5000000) {
+			last_warn_us = now;
+			spdlog::warn("vsync lock: setting {:.1f} ppm failed: {}", ppm, strerror(errno));
+		}
 		return false;
+	}
 	ppm_ = ppm;
 	return true;
 }
 
-void VsyncLock::set_ppm(int ppm) {
+// pclk_hz only (debugfs vsync_adjust is write-only).
+bool VsyncLock::read_knob(double *ppm) {
+	if (!knob_nominal_hz_)
+		return false;
+	char buf[24];
+	const ssize_t n = pread(knob_fd_, buf, sizeof(buf) - 1, 0);
+	if (n <= 0)
+		return false;
+	buf[n] = 0;
+	const unsigned long long hz = strtoull(buf, nullptr, 10);
+	if (!hz)
+		return false;
+	*ppm = ((double)hz / knob_nominal_hz_ - 1) * 1e6;
+	return true;
+}
+
+void VsyncLock::set_ppm(double ppm) {
 	if (knob_fd_ < 0)
 		return;
+	cmd_ppm_ = ppm;
+	if (slew_ppm_ > 0) {
+		// slew() takes it there. A modeset puts the kernel back on the
+		// nominal rate behind our back: slew from where it is.
+		double now;
+		if (read_knob(&now)) {
+			if (std::fabs(now - ppm_) > kKnobResyncPpm) {
+				spdlog::info("vsync lock: the trim was reset to {:.0f} ppm (from {:.0f}), slewing on from there",
+				             now, ppm_);
+				ppm_ = now;
+			}
+		} else if (!knob_nominal_hz_) {
+			write_knob(ppm_);
+		}
+		return;
+	}
 	if (knob_nominal_hz_)
 		ppm = std::max(ppm_ - kPclkStepPpm, std::min(ppm_ + kPclkStepPpm, ppm));
 	// Written even when unchanged: a modeset puts the kernel back on the
 	// nominal rate behind our back.
-	if (write_knob(ppm))
+	write_knob(ppm);
+}
+
+// Once per refresh: the trim one slew step closer to the controller's.
+void VsyncLock::slew() {
+	if (knob_fd_ < 0 || slew_ppm_ <= 0 || ppm_ == cmd_ppm_)
 		return;
-	static uint64_t last_warn_us = 0;
-	const uint64_t now = monotonic_us();
-	if (now - last_warn_us > 5000000) {
-		last_warn_us = now;
-		spdlog::warn("vsync lock: setting {} ppm failed: {}", ppm, strerror(errno));
-	}
+	write_knob(ppm_ + std::max(-slew_ppm_, std::min(slew_ppm_, cmd_ppm_ - ppm_)));
 }
 
 // q-quantile, partially reordering v.
@@ -406,6 +468,7 @@ void VsyncLock::update_margin() {
 }
 
 void VsyncLock::tick(uint64_t now_us) {
+	slew();
 	if (now_us - last_tick_us_ < kTickUs)
 		return;
 	const double dt_s = last_tick_us_ ? (now_us - last_tick_us_) / 1e6 : 0;
@@ -575,8 +638,10 @@ void VsyncLock::tick(uint64_t now_us) {
 						snaps_++;
 					}
 					double step = 0.2 * (target - target_lat_us_);
-					const double max_fall_us =
-						kTargetFallShare * (kMaxPpm - (ff_valid_ ? ff_ppm_ : 0.0)) * dt_s;
+					double fall_ppm = kMaxPpm - (ff_valid_ ? ff_ppm_ : 0.0);
+					if (slew_ppm_ > 0)
+						fall_ppm = std::min(fall_ppm, slew_ppm_ * 1e6 / period_us_ * kSlewFallS);
+					const double max_fall_us = kTargetFallShare * fall_ppm * dt_s;
 					step = std::max(step, -max_fall_us);
 					target_lat_us_ += step;
 					// A later target needs later vblanks: a slower refresh.
@@ -636,20 +701,36 @@ void VsyncLock::tick(uint64_t now_us) {
 		}
 
 		// Late frames need later vblanks: a slower refresh, negative ppm.
-		const double p = (ff_valid_ ? ff_ppm_ : 0) + slope_ppm - kKp * err_ms;
+		const double base = (ff_valid_ ? ff_ppm_ : 0) + slope_ppm;
 		const double integ = integ_ppm_ - kKi * err_ms * dt_s;
-		const double out = p + integ;
-		// No integral wind-up while the output is pinned at the limit.
-		if (std::fabs(out) <= kMaxPpm || std::fabs(integ) < std::fabs(integ_ppm_))
+		double out = base - kKp * err_ms + integ;
+		bool held = std::fabs(out) > kMaxPpm;
+		if (slew_ppm_ > 0) {
+			// No faster than the slew can stop the phase on target (kBrake).
+			const double per_s = slew_ppm_ * 1e6 / period_us_;
+			const double reach = per_s * kTickUs / 1e6;
+			const double vmax =
+				std::max(reach, kBrake * 1000 * std::sqrt(2 * per_s * 1e-3 * std::fabs(err_ms)));
+			if (std::fabs(out - base) > vmax) {
+				out = base + std::copysign(vmax, out - base);
+				held = true;
+			}
+			if (std::fabs(out - ppm_) > reach)
+				held = true;
+		}
+		// No integral wind-up while the output is held back: pinned at the
+		// knob's limit, or by the slew.
+		if (!held || std::fabs(integ) < std::fabs(integ_ppm_))
 			integ_ppm_ = integ;
-		set_ppm((int)std::lround(std::max(-(double)kMaxPpm, std::min((double)kMaxPpm, out))));
+		const double cmd = std::max(-(double)kMaxPpm, std::min((double)kMaxPpm, out));
+		set_ppm(slew_ppm_ > 0 ? cmd : (double)std::lround(cmd));
 
 		if (std::fabs(err_ms) < kLockMs) {
 			if (++lock_ticks_ >= kLockTicks && !locked_) {
 				locked_ = true;
 				spdlog::info("vsync lock: locked at {} ppm ({:+.0f} camera), frames every {} refresh(es), "
 				             "margin {:.1f} ms, frames wait {:.1f} ms",
-				             ppm_, ff_valid_ ? ff_ppm_ : 0.0, ratio, margin_us_ / 1000, wait_ms);
+				             std::lround(ppm_), ff_valid_ ? ff_ppm_ : 0.0, ratio, margin_us_ / 1000, wait_ms);
 			}
 		} else if (std::fabs(err_ms) > kUnlockMs) {
 			lock_ticks_ = 0;
@@ -677,7 +758,7 @@ void VsyncLock::tick(uint64_t now_us) {
 	spdlog::debug("vsync lock: ratio {} {} err {:+.2f} ms margin {:.2f} ms wait {:.2f} ms latency {:.2f} ms "
 	              "ppm {} ff {:+.0f} integ {:+.0f} lead {} us period {:.3f} us drops {} misses {}",
 	              ratio, slot_mode_ ? "slots" : "newest", err_ms, margin_us_ / 1000, wait_ms,
-	              target_lat_us_ / 1000, ppm_, ff_valid_ ? ff_ppm_ : 0.0, integ_ppm_, lead_us_, period_us_,
+	              target_lat_us_ / 1000, std::lround(ppm_), ff_valid_ ? ff_ppm_ : 0.0, integ_ppm_, lead_us_, period_us_,
 	              drops, misses);
 
 	rate_ticks_[rate_next_] = {drops, misses, dt_s};
@@ -706,14 +787,14 @@ void VsyncLock::tick(uint64_t now_us) {
 		             "latency p50 {:.1f} p99 {:.1f} max {:.1f} target {:.1f} ms; "
 		             "last 10 s: {:.0f} drops, {:.0f} misses, {} clock steps (largest {:.1f} ms), "
 		             "{} target drops",
-		             state, ppm_, err_ms, margin_us_ / 1000, wait_ms, lead_us_ / 1000.0, lat_p50_ms,
+		             state, std::lround(ppm_), err_ms, margin_us_ / 1000, wait_ms, lead_us_ / 1000.0, lat_p50_ms,
 		             lat_p99_ms, lat_max_ms, target_lat_us_ / 1000, rate_drops, rate_misses, steps,
 		             largest_step_us / 1000, snaps_);
 		snaps_ = 0;
 	}
 
 	if (dump_) {
-		fprintf(dump_, "T %llu %.0f %d %.0f %.0f %u %.0f\n", (unsigned long long)now_us, target_lat_us_, ppm_,
+		fprintf(dump_, "T %llu %.0f %.0f %.0f %.0f %u %.0f\n", (unsigned long long)now_us, target_lat_us_, ppm_,
 		        err_ms * 1000, margin_us_, lead_us_, ff_valid_ ? ff_ppm_ : 0.0);
 		fflush(dump_);
 	}
@@ -721,7 +802,7 @@ void VsyncLock::tick(uint64_t now_us) {
 	void *batch = osd_batch_init(9);
 	osd_add_str_fact(batch, "video.sync.state", NULL, 0, state);
 	osd_add_bool_fact(batch, "video.sync.locked", NULL, 0, locked_);
-	osd_add_int_fact(batch, "video.sync.ppm", NULL, 0, ppm_);
+	osd_add_int_fact(batch, "video.sync.ppm", NULL, 0, (int)std::lround(ppm_));
 	osd_add_double_fact(batch, "video.sync.error_ms", NULL, 0, ratio ? err_ms : 0);
 	osd_add_double_fact(batch, "video.sync.margin_ms", NULL, 0, margin_us_ / 1000);
 	osd_add_double_fact(batch, "video.sync.wait_ms", NULL, 0, wait_ms);

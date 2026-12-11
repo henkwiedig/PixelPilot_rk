@@ -204,6 +204,7 @@ static int vsync_lock_smoothness = VsyncLock::kDefaultSmoothness;
 static double vsync_lock_quantile = 0;       // 0: from the smoothness level
 static double vsync_lock_window_s = 10;
 static double vsync_lock_max_margin_ms = 0;  // 0: from the smoothness level
+static double vsync_lock_slew_ppm = 0;       // 0: the trim steps as far as the kernel takes
 static const char *vsync_lock_dump = nullptr;
 static VsyncLock vsync_lock;
 bool disable_gregidr = false;
@@ -2461,6 +2462,9 @@ void printHelp() {
     "    --vsync-lock-max-margin <ms> - Instead of the level's: most the target may wait beyond\n"
     "                             the median frame for the late ones (2-50)\n"
     "\n"
+    "    --vsync-lock-slew <ppm> - Move the refresh-rate trim at most this far per refresh\n"
+    "                             (0.1-100), for display paths a step upsets (P1 HD VRX: 1)\n"
+    "\n"
     "    --vsync-lock-dump <path> - Write every frame's, vblank's and controller tick's timing\n"
     "                             to path (strftime template, e.g. /media/dvr/vsync_%%Y%%m%%d_%%H%%M%%S.txt)\n"
     "\n"
@@ -2823,6 +2827,18 @@ int main(int argc, char **argv)
 		continue;
 	}
 
+	__OnArgument("--vsync-lock-slew") {
+		const char *v = __ArgValue;
+		const double r = atof(v);
+		if (r < 0.1 || r > 100) {
+			fprintf(stderr, "--vsync-lock-slew must be 0.1-100 ppm, not %s\n", v);
+			printHelp();
+			return -1;
+		}
+		vsync_lock_slew_ppm = r;
+		continue;
+	}
+
 	__OnArgument("--disable-gregidr") {
 		disable_gregidr = true;
 		continue;
@@ -3125,7 +3141,8 @@ int main(int argc, char **argv)
 		if (vsync_lock_max_margin_ms > 0)
 			max_margin_ms = vsync_lock_max_margin_ms;
 		vsync_lock.init(drm_fd, output_list->crtc_index, (double)m.htotal * m.vtotal * 1000.0 / m.clock,
-		                m.clock, vsync_lock_guard_us, quantile, vsync_lock_window_s, max_margin_ms, extra_ms);
+		                m.clock, vsync_lock_guard_us, quantile, vsync_lock_window_s, max_margin_ms, extra_ms,
+		                vsync_lock_slew_ppm);
 		signal(SIGTERM, vsync_lock_sigterm);
 		if (vsync_lock_dump)
 			vsync_lock.open_dump(vsync_lock_dump);
