@@ -295,6 +295,18 @@ private:
     bool m_dvr_reenc_ts_anchored = false;
     int64_t m_dvr_reenc_ts_offset_ns = 0;
     GstClockTime m_dvr_reenc_last_pts = GST_CLOCK_TIME_NONE;
+    // Its input bound (dvr_reenc_push): the appsrc's size, its codec (to find
+    // the keyframe it resumes on) and whether it is dropping, guarded by
+    // m_dvr_reenc_src_mutex; the drops counted for dvr_log_reenc_drops.
+    guint m_dvr_reenc_queue_bytes = 0;
+    VideoCodec m_dvr_reenc_push_codec = VideoCodec::H264;
+    bool m_dvr_reenc_dropping = false;
+    std::atomic<uint64_t> m_dvr_reenc_dropped{0};
+    uint64_t m_dvr_reenc_dropped_logged = 0;
+    uint64_t m_dvr_reenc_drop_log_ms = 0;
+    void dvr_log_reenc_drops(bool final);
+    // How long a recorder's stop may wait for its mp4 to be finished.
+    gint64 dvr_finish_max_us() const;
     GstPad* m_dvr_reenc_tee_audio_pad = nullptr;
 };
 #endif

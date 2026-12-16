@@ -2671,26 +2671,67 @@ static void dvr_drain_element_messages(GstBus* bus) {
     while ((m = gst_bus_pop_filtered(bus, GST_MESSAGE_ELEMENT)) != nullptr) gst_message_unref(m);
 }
 
-// Wait (bounded) for the splitmuxsink to post fragment-closed after an EOS, so
-// the mp4 moov is written before the bin is torn down. Returns the closed
-// file's path (empty on timeout).
-static std::string dvr_wait_fragment_closed(GstBus* bus) {
+// Wait for the splitmuxsink to post fragment-closed after an EOS, so the mp4
+// is finished (its moov written) before the bin is torn down: a teardown
+// first leaves a fragmented file that only some players open. Returns the
+// closed file's path (empty on timeout).
+//
+// The EOS reaches the muxer only behind what the branch still holds for the
+// disk: with an SD card that fell behind, the raw branch's full dvr_vq (6-16
+// MB, a few seconds of writing on a slow card; 2026-12-16, a F1 VRX: 8.4 MB,
+// finished after more than 2 s). So the wait goes on for as long as that
+// backlog (queued_bytes, the bytes the branch still holds) keeps shrinking,
+// plus kDvrFinishGraceUs for the muxer's own end once it is gone, up to
+// max_wait_us. A disk that takes nothing for kDvrFinishGraceUs ends it.
+static constexpr gint64 kDvrFinishMinUs = 2 * G_USEC_PER_SEC;
+static constexpr gint64 kDvrFinishGraceUs = 5 * G_USEC_PER_SEC;
+static constexpr gint64 kDvrFinishMaxUs = 30 * G_USEC_PER_SEC;
+
+static std::string dvr_wait_fragment_closed(GstBus* bus, const std::function<guint64()>& queued_bytes,
+                                            gint64 max_wait_us, const char* what) {
     if (!bus) return {};
-    const gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND * 2;
+    const gint64 t0 = g_get_monotonic_time();
+    gint64 progress = t0;
+    guint64 queued = queued_bytes ? queued_bytes() : 0;
+    const guint64 queued0 = queued;
     bool closed = false;
     std::string location;
-    while (!closed && g_get_monotonic_time() < deadline) {
+    for (;;) {
         GstMessage* msg = gst_bus_timed_pop_filtered(bus, 100 * GST_MSECOND, GST_MESSAGE_ELEMENT);
-        if (!msg) continue;
-        if (gst_message_has_name(msg, "splitmuxsink-fragment-closed")) {
-            closed = true;
-            const gchar* loc = gst_structure_get_string(gst_message_get_structure(msg), "location");
-            if (loc) location = loc;
+        if (msg) {
+            if (gst_message_has_name(msg, "splitmuxsink-fragment-closed")) {
+                closed = true;
+                const gchar* loc = gst_structure_get_string(gst_message_get_structure(msg), "location");
+                if (loc) location = loc;
+            }
+            gst_message_unref(msg);
+            if (closed) break;
         }
-        gst_message_unref(msg);
+        const gint64 now = g_get_monotonic_time();
+        if (queued_bytes) {
+            const guint64 q = queued_bytes();
+            if (q < queued) progress = now;
+            queued = q;
+        }
+        if (now - t0 >= max_wait_us) break;
+        if (now - t0 >= kDvrFinishMinUs && now - progress >= kDvrFinishGraceUs) break;
     }
-    if (!closed) spdlog::warn("[DVR] timed out waiting for mp4 finalization");
+    const double secs = (g_get_monotonic_time() - t0) / 1e6;
+    if (!closed)
+        spdlog::warn("[DVR] {}: timed out waiting for mp4 finalization after {:.1f} s ({:.1f} MB still "
+                     "waiting for the disk): the file stays fragmented", what, secs, queued / 1048576.0);
+    else if (secs * G_USEC_PER_SEC >= kDvrFinishMinUs)
+        spdlog::info("[DVR] {}: mp4 finished after {:.1f} s ({:.1f} MB were waiting for the disk)",
+                     what, secs, queued0 / 1048576.0);
     return location;
+}
+
+// How long a stop may wait for its mp4. From the frame-shm ring the recorders
+// start and stop on their own thread (loop_dvr_frame_shm), which no picture
+// waits for. From RTP that is the appsink pull thread, which feeds the live
+// video: there the wait stays at the old 2 s.
+gint64 GstRtpReceiver::dvr_finish_max_us() const {
+    return m_frame_shm.empty() ? kDvrFinishMinUs : kDvrFinishMaxUs;
 }
 
 // Finished recordings still sit in the page cache after finalization; the moov
@@ -3098,11 +3139,19 @@ void GstRtpReceiver::dvr_remove_record_bin() {
     }
 
     GstBus* bus = m_gst_pipeline ? gst_element_get_bus(m_gst_pipeline) : nullptr;
+    GstElement* vq = gst_bin_get_by_name(GST_BIN(bin), "dvr_vq");
     dvr_drain_element_messages(bus);
     if (rsrc) gst_app_src_end_of_stream(GST_APP_SRC(rsrc));
     if (gv) gst_pad_send_event(gv, gst_event_new_eos());
     if (ga) gst_pad_send_event(ga, gst_event_new_eos());
-    dvr_sync_recording_async(dvr_wait_fragment_closed(bus));
+    auto queued = [rsrc, vq]() -> guint64 {
+        guint64 n = rsrc ? gst_app_src_get_current_level_bytes(GST_APP_SRC(rsrc)) : 0;
+        guint vq_bytes = 0;
+        if (vq) g_object_get(vq, "current-level-bytes", &vq_bytes, NULL);
+        return n + vq_bytes;
+    };
+    dvr_sync_recording_async(dvr_wait_fragment_closed(bus, queued, dvr_finish_max_us(), "raw file"));
+    if (vq) gst_object_unref(vq);
     if (bus) gst_object_unref(bus);
 
     if (gv) gst_object_unref(gv);
@@ -3146,6 +3195,23 @@ void GstRtpReceiver::dvr_log_raw_drops(bool final) {
     m_dvr_raw_drop_log_ms = now;
 }
 
+// The re-encoded file's drops (dvr_reenc_push), logged like the raw file's.
+void GstRtpReceiver::dvr_log_reenc_drops(bool final) {
+    const uint64_t n = m_dvr_reenc_dropped.load(std::memory_order_relaxed);
+    if (final) {
+        if (n)
+            spdlog::warn("[DVR/reenc] re-encoded file: {} frames dropped in this recording, the disk fell behind", n);
+        return;
+    }
+    const uint64_t now = now_ms();
+    if (n == m_dvr_reenc_dropped_logged || now - m_dvr_reenc_drop_log_ms < 5000)
+        return;
+    spdlog::warn("[DVR/reenc] re-encoded file: {} frames dropped, the disk fell behind ({:.1f} MB were waiting)",
+                 n - m_dvr_reenc_dropped_logged, m_dvr_reenc_queue_bytes / (1024.0 * 1024.0));
+    m_dvr_reenc_dropped_logged = n;
+    m_dvr_reenc_drop_log_ms = now;
+}
+
 // --- Re-encode record branch (appsrc video + Opus) --------------------------
 
 void GstRtpReceiver::dvr_reenc_set_config(VideoCodec codec, int64_t max_size_bytes,
@@ -3180,6 +3246,25 @@ void GstRtpReceiver::dvr_reenc_push(std::shared_ptr<std::vector<uint8_t>> nal, u
     if (!nal || nal->empty()) return;
     std::lock_guard<std::mutex> lk(m_dvr_reenc_src_mutex);
     if (!m_dvr_reenc_appsrc) return;  // not recording (yet); drop
+    // The appsrc holds what the disk has not taken yet, and nothing else bounds
+    // it (block=false, no leaky-type): with an SD card that falls behind it
+    // grew until the memory guard stopped the recording (2026-12-16, a 128 MB
+    // F1 VRX recording both). Bounded like the raw branch's dvr_vq instead:
+    // when it is full the new pictures go, and the recording goes on from the
+    // first keyframe (the encoder makes one a second) once it is half empty, so
+    // the file skips ahead instead of showing broken pictures.
+    const guint64 level = gst_app_src_get_current_level_bytes(GST_APP_SRC(m_dvr_reenc_appsrc));
+    if (m_dvr_reenc_dropping) {
+        if (level > m_dvr_reenc_queue_bytes / 2 || !has_idr_frame(nal->data(), nal->size(), m_dvr_reenc_push_codec)) {
+            m_dvr_reenc_dropped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        m_dvr_reenc_dropping = false;
+    } else if (m_dvr_reenc_queue_bytes && level + nal->size() > m_dvr_reenc_queue_bytes) {
+        m_dvr_reenc_dropping = true;
+        m_dvr_reenc_dropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     GstBuffer* buf = gst_buffer_new_allocate(nullptr, nal->size(), nullptr);
     gst_buffer_fill(buf, 0, nal->data(), nal->size());
     if (ts_us) {
@@ -3227,6 +3312,8 @@ void GstRtpReceiver::dvr_reenc_tick() {
         dvr_add_reenc_bin();
     } else if (!want && active) {
         dvr_remove_reenc_bin();
+    } else if (active) {
+        dvr_log_reenc_drops(false);
     }
 }
 
@@ -3289,7 +3376,8 @@ void GstRtpReceiver::dvr_add_reenc_bin() {
     GstCaps* caps = gst_caps_new_simple(h265 ? "video/x-h265" : "video/x-h264",
                                         "stream-format", G_TYPE_STRING, "byte-stream",
                                         "alignment", G_TYPE_STRING, "au", NULL);
-    g_object_set(src, "caps", caps, "max-bytes", (guint64)(8 * 1024 * 1024), "block", FALSE, NULL);
+    const guint queue_bytes = dvr_queue_bytes(); // the bound dvr_reenc_push keeps
+    g_object_set(src, "caps", caps, "max-bytes", (guint64)queue_bytes, "block", FALSE, NULL);
     gst_caps_unref(caps);
 
     // Custom split filenames from the resolved base path (freed with the sink).
@@ -3332,11 +3420,18 @@ void GstRtpReceiver::dvr_add_reenc_bin() {
         std::lock_guard<std::mutex> lk(m_dvr_reenc_src_mutex);
         m_dvr_reenc_appsrc = src;
         m_dvr_reenc_ts_anchored = false;
+        m_dvr_reenc_queue_bytes = queue_bytes;
+        m_dvr_reenc_push_codec = codec;
+        m_dvr_reenc_dropping = false;
     }
+    m_dvr_reenc_dropped.store(0, std::memory_order_relaxed);
+    m_dvr_reenc_dropped_logged = 0;
+    m_dvr_reenc_drop_log_ms = 0;
     m_dvr_reenc_bin = bin;
     m_dvr_reenc_active.store(true, std::memory_order_relaxed);
-    spdlog::info("[DVR/reenc] recording -> {}.mp4 (video={}, audio={}, split={}MB)",
-                 base, h265 ? "H.265" : "H.264", audio ? "opus" : "none", max_bytes / 1000000);
+    spdlog::info("[DVR/reenc] recording -> {}.mp4 (video={}, audio={}, split={}MB, queue {:.1f} MB)",
+                 base, h265 ? "H.265" : "H.264", audio ? "opus" : "none", max_bytes / 1000000,
+                 queue_bytes / (1024.0 * 1024.0));
 
     idr_request_record_start();          // air-side keyframe
     if (on_start) on_start();            // encoder-side keyframe (open first fragment)
@@ -3364,7 +3459,10 @@ void GstRtpReceiver::dvr_remove_reenc_bin() {
     dvr_drain_element_messages(bus);
     if (src) gst_app_src_end_of_stream(GST_APP_SRC(src));
     if (ga) gst_pad_send_event(ga, gst_event_new_eos());
-    dvr_sync_recording_async(dvr_wait_fragment_closed(bus));
+    auto queued = [src]() -> guint64 {
+        return src ? gst_app_src_get_current_level_bytes(GST_APP_SRC(src)) : 0;
+    };
+    dvr_sync_recording_async(dvr_wait_fragment_closed(bus, queued, dvr_finish_max_us(), "re-encoded file"));
     if (bus) gst_object_unref(bus);
 
     if (ga) gst_object_unref(ga);
@@ -3378,6 +3476,7 @@ void GstRtpReceiver::dvr_remove_reenc_bin() {
     m_dvr_reenc_bin = nullptr;
     m_dvr_reenc_active.store(false, std::memory_order_relaxed);
     spdlog::info("[DVR/reenc] recording stopped");
+    dvr_log_reenc_drops(true);
 }
 
 void idr_set_enabled(bool enabled) {

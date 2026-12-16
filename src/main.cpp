@@ -1285,13 +1285,69 @@ void *__DISPLAY_THREAD__(void *param)
 int signal_flag = 0;
 int return_value = 0;
 
-// SIGTERM ends pixelpilot without any cleanup (pixelpilot.sh takes the
-// exit status 143 as "stop"): put the refresh rate back first.
-static void vsync_lock_sigterm(int signum)
+// SIGTERM (S99pixelpilot stop: every poweroff and every restart) ends
+// pixelpilot without the rest of the cleanup, killed by the signal (exit
+// status 143, which pixelpilot.sh takes as "stop"), the refresh rate put
+// back first. A recording in progress is finished before that, or its mp4
+// stays fragmented and only some players open it: the handler wakes
+// sigterm_thread through sigterm_pipe, which stops the recording and waits
+// for it. A second SIGTERM, or one before that thread runs, ends it at once.
+static int sigterm_pipe[2] = {-1, -1};
+static constexpr int kSigtermFinishMs = 40000;   // above one file's longest finish (30 s)
+
+static void sigterm_die()
 {
 	vsync_lock.reset_from_signal();
-	signal(signum, SIG_DFL);
-	raise(signum);
+	signal(SIGTERM, SIG_DFL);
+	raise(SIGTERM);
+}
+
+static void sigterm_handler(int)
+{
+	const int fd = sigterm_pipe[1];
+	sigterm_pipe[1] = -1;
+	if (fd >= 0) {
+		const char c = 1;
+		if (write(fd, &c, 1) == 1)
+			return;
+	}
+	sigterm_die();
+}
+
+extern "C" void dvr_stop_all(void);
+
+static bool dvr_recording_now()
+{
+	return receiver && (receiver->dvr_is_recording() || receiver->dvr_reenc_is_recording());
+}
+
+static void sigterm_thread()
+{
+	pthread_setname_np(pthread_self(), "sigterm");
+	char c;
+	while (read(sigterm_pipe[0], &c, 1) < 0 && errno == EINTR) {
+	}
+	if (dvr_enabled || dvr_recording_now()) {
+		spdlog::info("SIGTERM: finishing the recording first");
+		dvr_stop_all();
+		const auto t0 = std::chrono::steady_clock::now();
+		auto ms = [&t0] {
+			return (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		};
+		// A recorder starting just now shows up a tick later (dvr_tick, 50 ms).
+		usleep(200 * 1000);
+		while (dvr_recording_now() && ms() < kSigtermFinishMs)
+			usleep(50 * 1000);
+		if (dvr_recording_now())
+			spdlog::warn("SIGTERM: the recording is still not finished after {} ms, ending anyway", ms());
+		else
+			spdlog::info("SIGTERM: recording finished in {} ms", ms());
+	}
+	// The log file is flushed on warnings and every 5 s: the signal would
+	// take the rest with it.
+	if (auto logger = spdlog::default_logger())
+		logger->flush();
+	sigterm_die();
 }
 
 void sig_handler(int signum)
@@ -3143,7 +3199,7 @@ int main(int argc, char **argv)
 		vsync_lock.init(drm_fd, output_list->crtc_index, (double)m.htotal * m.vtotal * 1000.0 / m.clock,
 		                m.clock, vsync_lock_guard_us, quantile, vsync_lock_window_s, max_margin_ms, extra_ms,
 		                vsync_lock_slew_ppm);
-		signal(SIGTERM, vsync_lock_sigterm);
+		signal(SIGTERM, sigterm_handler);
 		if (vsync_lock_dump)
 			vsync_lock.open_dump(vsync_lock_dump);
 	}
@@ -3214,7 +3270,12 @@ int main(int argc, char **argv)
 	if (dvr_template) {
 		signal(SIGUSR1, sigusr1_handler);
 		std::thread(dvr_memory_guard).detach();
+		if (pipe2(sigterm_pipe, O_CLOEXEC) == 0)
+			std::thread(sigterm_thread).detach();
+		else
+			sigterm_pipe[0] = sigterm_pipe[1] = -1;
 	}
+	signal(SIGTERM, sigterm_handler);
 	signal(SIGUSR2, sigusr2_handler);
  	//////////////////// THREADS SETUP
 	
