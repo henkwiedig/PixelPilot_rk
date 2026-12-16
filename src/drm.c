@@ -970,7 +970,7 @@ void modeset_apply_video_scale(int fd, struct modeset_output *out)
 	drmModeAtomicFree(req);
 }
 
-int modeset_perform_modeset(int fd, struct modeset_output *out, drmModeAtomicReq * req, struct drm_object *plane, int fb_id, uint32_t width, uint32_t height, int zpos)
+int modeset_test_modeset(int fd, struct modeset_output *out, drmModeAtomicReq * req, struct drm_object *plane, int fb_id, uint32_t width, uint32_t height, int zpos)
 {
 	int ret, flags;
 
@@ -999,14 +999,20 @@ int modeset_perform_modeset(int fd, struct modeset_output *out, drmModeAtomicReq
 				out->video_no_scaling = false;
 		}
 	}
-	if (ret < 0) {
+	if (ret < 0)
 		fprintf(stderr, "test-only atomic commit failed for plane %d: %m\n", plane->id);
+	return ret;
+}
+
+int modeset_perform_modeset(int fd, struct modeset_output *out, drmModeAtomicReq * req, struct drm_object *plane, int fb_id, uint32_t width, uint32_t height, int zpos)
+{
+	int ret = modeset_test_modeset(fd, out, req, plane, fb_id, width, height, zpos);
+
+	if (ret < 0)
 		return ret;
-	}
 
 	/* initial modeset on all outputs */
-	flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
-	ret = drmModeAtomicCommit(fd, req, flags, NULL);
+	ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
 	if (ret < 0)
 		fprintf(stderr, "modeset atomic commit failed for plane %d: %m\n", plane->id);
 

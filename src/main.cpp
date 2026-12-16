@@ -186,6 +186,9 @@ void set_mpp_decoding_parameters(MppApi * mpi, MppCtx ctx);
 #endif
 static pthread_mutex_t mpp_reinit_mutex = PTHREAD_MUTEX_INITIALIZER;
 static std::atomic<bool> mpp_reinit_pending{false};
+// New decoder buffers went up behind the full-screen black placeholder: the next
+// frame flipped to brings the video plane's own geometry (set_video_plane).
+static std::atomic<bool> video_geometry_pending{false};
 
 bool mavlink_dvr_on_arm = false;
 bool osd_custom_message = false;
@@ -625,10 +628,35 @@ static void init_v4l2_buffers(const V4l2Decoder::Frame &fmt)
 
 	// Black until the first frame is flipped to: the new buffers hold
 	// nothing yet. The display thread has its own request in use.
-	const uint32_t first_fb = output_list->black_video_fb ? output_list->black_video_fb : fmt.fb_id;
+	const uint32_t black = output_list->black_video_fb;
 	drmModeAtomicReq *req = drmModeAtomicAlloc();
-	int ret = modeset_perform_modeset(drm_fd, output_list, req, &output_list->video_plane, first_fb,
-	                                  output_list->video_frm_width, output_list->video_frm_height, video_zpos);
+	int ret;
+	if (black && (fmt.width > output_list->mode.hdisplay || fmt.height > output_list->mode.vdisplay)) {
+		// The placeholder is screen-sized and cannot carry a larger video's
+		// geometry (a 1080p stream on a 720p screen: "invalid source
+		// coordinates"). That commit failing also left the plane off the
+		// CRTC when PixelPilot started into a running stream, and every
+		// flip after it failed: black for good. So the geometry is checked
+		// on the decoder's own buffer, the placeholder goes up full screen,
+		// and the first frame brings the geometry along.
+		ret = modeset_test_modeset(drm_fd, output_list, req, &output_list->video_plane, fmt.fb_id,
+		                           output_list->video_frm_width, output_list->video_frm_height, video_zpos);
+		drmModeAtomicFree(req);
+		req = drmModeAtomicAlloc();
+		if (ret >= 0) {
+			set_drm_object_property(req, &output_list->connector, "CRTC_ID", output_list->crtc.id);
+			set_drm_object_property(req, &output_list->crtc, "MODE_ID", output_list->mode_blob_id);
+			set_drm_object_property(req, &output_list->crtc, "ACTIVE", 1);
+			set_drm_object_property(req, &output_list->video_plane, "FB_ID", black);
+			modeset_set_video_geometry(output_list, req, 1, video_zpos);
+			ret = drmModeAtomicCommit(drm_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+			if (ret >= 0)
+				video_geometry_pending.store(true, std::memory_order_release);
+		}
+	} else {
+		ret = modeset_perform_modeset(drm_fd, output_list, req, &output_list->video_plane, black ? black : fmt.fb_id,
+		                              output_list->video_frm_width, output_list->video_frm_height, video_zpos);
+	}
 	drmModeAtomicFree(req);
 	if (ret < 0)
 		spdlog::error("Video plane: no mode for {}x{}", fmt.width, fmt.height);
@@ -954,11 +982,13 @@ static PlaneChange set_video_plane(DisplayPlaneState &st, int fb_id, bool front_
 	static const uint64_t NO_VIDEO_BLACK_MS = 5000;
 	int ret;
 
+	const bool geometry_pending = (fb_id != 0 || front_frame) &&
+		video_geometry_pending.exchange(false, std::memory_order_acq_rel);
 	if (fb_id != 0) {
 		ret = set_drm_object_property(output_list->video_request, &output_list->video_plane, "FB_ID", fb_id);
 		assert(ret>0);
 		st.last_video_frame_ms = get_time_ms();
-		if (st.video_showing_black) {
+		if (st.video_showing_black || geometry_pending) {
 			// Video resumed: restore the real (aspect-scaled) geometry.
 			modeset_set_video_geometry(output_list, output_list->video_request, 0, video_zpos);
 			st.video_showing_black = false;
@@ -971,7 +1001,7 @@ static PlaneChange set_video_plane(DisplayPlaneState &st, int fb_id, bool front_
 		// screen. The plane only needs touching when it comes back from
 		// the no-video backdrop.
 		st.last_video_frame_ms = get_time_ms();
-		if (st.video_showing_black) {
+		if (st.video_showing_black || geometry_pending) {
 			ret = set_drm_object_property(output_list->video_request, &output_list->video_plane, "FB_ID", front_buf.fb_id);
 			assert(ret>0);
 			modeset_set_video_geometry(output_list, output_list->video_request, 0, video_zpos);
