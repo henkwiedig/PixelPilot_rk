@@ -109,7 +109,7 @@ public:
 	// The vblank time a frame captured at capture_us belongs to (to within
 	// half a refresh), 0: no capture-time scheduling, show the newest frame.
 	uint64_t due_us(uint64_t capture_us) const {
-		return slot_mode_ && capture_us ? (uint64_t)((int64_t)capture_us + (int64_t)target_lat_us_) : 0;
+		return slot_mode_ && !holding_ && capture_us ? (uint64_t)((int64_t)capture_us + (int64_t)target_lat_us_) : 0;
 	}
 	// A vblank was seen (page flip event or vblank wait).
 	void vblank(uint32_t seq, uint64_t t_us);
@@ -232,6 +232,14 @@ private:
 	unsigned snaps_ = 0;        // target drops by whole refreshes, since the last summary
 	uint64_t last_snap_log_us_ = 0;
 	bool locked_ = false;
+	// Frames coming in unevenly (a backlog on the link or in the decoder),
+	// the camera's evenly (tick()): newest frames, the lock held, until the
+	// uneven ones have left the window.
+	static const uint64_t kMaxHoldUs = 8000000;
+	bool holding_ = false;
+	uint64_t hold_since_us_ = 0;
+	uint64_t last_irregular_us_ = 0;
+	unsigned hold_ratio_ = 0;
 	int lock_ticks_ = 0;
 	uint64_t last_tick_us_ = 0;
 	unsigned last_ratio_ = 0;

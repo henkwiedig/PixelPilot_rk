@@ -514,6 +514,56 @@ void VsyncLock::tick(uint64_t now_us) {
 			ratio = (unsigned)r;
 	}
 
+	// The same from the capture times: the camera's clock, which the link
+	// doesn't move.
+	unsigned camera_ratio = 0;
+	if (win.size() >= 20) {
+		std::vector<double> civ;
+		civ.reserve(win.size() - 1);
+		for (size_t i = 1; i < win.size(); i++)
+			if (win[i].capture_us && win[i - 1].capture_us)
+				civ.push_back((double)(int64_t)(win[i].capture_us - win[i - 1].capture_us) / period_us_);
+		if (civ.size() >= win.size() / 2 && civ.size() >= 20) {
+			const double c = quantile(civ, 0.5);
+			const long r = std::lround(c);
+			if (r >= 1 && r <= 4 && std::fabs(c - r) < 0.1)
+				camera_ratio = (unsigned)r;
+		}
+	}
+
+	// Frames coming in unevenly while the camera's come as before are a
+	// backlog on the way, mostly the link's: building up as it fades (the
+	// frames trickle in, 1.11 refreshes apart), bunching up as it drains or
+	// after a stall (0.85, a stall of a second 0.45); the decoder falling
+	// behind does the same. Waiting for their slots would only add the
+	// backlog's latency, so the newest frame goes out at each vblank, as
+	// without the lock. The lock itself holds: trim, camera rate, target,
+	// margin. Thrown away as before, the lock started over each time, 10-30 s
+	// at 1 ppm per refresh to a new phase, and at range the next fade came
+	// first (a P1 HD VRX in flight went back to free running every few
+	// seconds and seldom locked). The hold lasts until the irregular frames
+	// have left the window, so they spoil neither the latency target nor the
+	// margin; past kMaxHoldUs, or with the camera at another rate, the lock
+	// starts over as before.
+	if (!ratio && camera_ratio)
+		last_irregular_us_ = now_us;
+	const bool hold = holding_ ?
+		camera_ratio == hold_ratio_ && now_us - last_irregular_us_ < kWindowUs &&
+			now_us - hold_since_us_ < kMaxHoldUs :
+		!ratio && camera_ratio && camera_ratio == last_ratio_ && slot_mode_;
+	if (hold && !holding_) {
+		holding_ = true;
+		hold_since_us_ = now_us;
+		hold_ratio_ = camera_ratio;
+		spdlog::info("vsync lock: video at {:.2f} refreshes per frame, the camera's every {}: frames coming in "
+		             "unevenly, the newest shown until they are even again, the lock holds",
+		             refreshes_per_frame, camera_ratio);
+	} else if (!hold && holding_) {
+		holding_ = false;
+		spdlog::info("vsync lock: hold over after {:.1f} s{}", (now_us - hold_since_us_) / 1e6,
+		             ratio ? "" : ", starting over");
+	}
+
 	// How long the median frame waits from ready to its vblank: up to the
 	// next commit deadline, then the lead.
 	double wait_ms = 0;
@@ -529,7 +579,9 @@ void VsyncLock::tick(uint64_t now_us) {
 	double err_ms = 0;
 	double slope_ppm = 0;  // the target latency's own move, fed forward
 	double lat_p50_ms = 0, lat_p99_ms = 0, lat_max_ms = 0;
-	if (ratio) {
+	if (holding_) {
+		// Held: nothing moves.
+	} else if (ratio) {
 		// The camera's frame period from the capture timestamps: a trimmed
 		// mean of the intervals, so a lost frame or a step in the clock
 		// mapping only spoils one interval.
@@ -751,9 +803,9 @@ void VsyncLock::tick(uint64_t now_us) {
 			spdlog::info("vsync lock: lost, no lockable video");
 		locked_ = false;
 	}
-	if (ratio != last_ratio_ && !ratio && refreshes_per_frame > 0)
+	if (ratio != last_ratio_ && !ratio && refreshes_per_frame > 0 && !holding_)
 		spdlog::info("vsync lock: video at {:.2f} refreshes per frame, not lockable", refreshes_per_frame);
-	last_ratio_ = ratio;
+	last_ratio_ = holding_ ? hold_ratio_ : ratio;
 
 	spdlog::debug("vsync lock: ratio {} {} err {:+.2f} ms margin {:.2f} ms wait {:.2f} ms latency {:.2f} ms "
 	              "ppm {} ff {:+.0f} integ {:+.0f} lead {} us period {:.3f} us drops {} misses {}",
@@ -770,7 +822,7 @@ void VsyncLock::tick(uint64_t now_us) {
 		rate_s += t.dt_s;
 	}
 
-	const char *state = locked_ ? "locked" : ratio ? "locking" : win.size() >= 20 ? "free" : "idle";
+	const char *state = holding_ ? "hold" : locked_ ? "locked" : ratio ? "locking" : win.size() >= 20 ? "free" : "idle";
 	// For the log (support packages): a summary every ~10 s.
 	if (++summary_ticks_ >= kRateTicks) {
 		summary_ticks_ = 0;
@@ -801,7 +853,7 @@ void VsyncLock::tick(uint64_t now_us) {
 
 	void *batch = osd_batch_init(9);
 	osd_add_str_fact(batch, "video.sync.state", NULL, 0, state);
-	osd_add_bool_fact(batch, "video.sync.locked", NULL, 0, locked_);
+	osd_add_bool_fact(batch, "video.sync.locked", NULL, 0, locked_ && !holding_);
 	osd_add_int_fact(batch, "video.sync.ppm", NULL, 0, (int)std::lround(ppm_));
 	osd_add_double_fact(batch, "video.sync.error_ms", NULL, 0, ratio ? err_ms : 0);
 	osd_add_double_fact(batch, "video.sync.margin_ms", NULL, 0, margin_us_ / 1000);
