@@ -154,6 +154,11 @@ void bind_dialog_trigger(void) {
     g_bind_dialog.group = lv_group_create();
     lv_group_add_obj(g_bind_dialog.group, g_bind_dialog.action_btn);
     lv_indev_set_group(indev_drv, g_bind_dialog.group);
+    /* Opened from the menu, the ENTER that chose "Bind" is still held: menu
+     * rows fire on the press, and the keypad sends CLICKED on the release to
+     * whatever is focused then -- Cancel -- which killed the bind at once.
+     * Wait for a fresh press. No-op for the bind button (no key held). */
+    lv_indev_wait_release(indev_drv);
 
     g_bind_dialog.timer = lv_timer_create(bind_dialog_poll_cb, 100, NULL);
 }
