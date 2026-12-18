@@ -50,7 +50,9 @@ static char sim_restream_ip[64] = "";
 bool restream_get_enabled() { return sim_restream_enabled; }
 void restream_set_enabled(bool enabled) { sim_restream_enabled = enabled; }
 void restream_scan_clients(char* buf, size_t buf_len) {
-    if (buf && buf_len) snprintf(buf, buf_len, "Auto\n192.168.1.23\n192.168.1.47");
+    if (buf && buf_len) snprintf(buf, buf_len, "Auto" "\x1f" "Streams to the first device found on the goggles' "
+                                 "WiFi or USB, checked every second, and stays with it while it is "
+                                 "there. Pick an address to stream only there.\n192.168.1.23\n192.168.1.47");
 }
 const char* restream_get_manual_ip() { return sim_restream_ip; }
 void restream_set_manual_ip(const char* ip) {

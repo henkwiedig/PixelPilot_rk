@@ -3510,7 +3510,11 @@ void restream_scan_clients(char* buf, size_t buf_len) {
         pinned_ip = g_restream_pinned_ip;
     }
 
-    std::string combined = "Auto";
+    // "Auto" carries a tip for the menu after \x1f (COLSTACK_TIP_SEP), cut off
+    // before the value is compared or set.
+    std::string combined = "Auto" "\x1f" "Streams to the first device found on the goggles' "
+                           "WiFi or USB, checked every second, and stays with it while it is "
+                           "there. Pick an address to stream only there.";
     for (const auto& ip : ips) {
         combined += '\n';
         combined += ip;

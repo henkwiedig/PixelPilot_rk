@@ -28,6 +28,8 @@
 #         emit_values "20\n40"        – static list
 #         emit_values "0 100"         – numeric range "min max"
 #         emit_values_cmd <cmd...>    – dynamic values from a command's stdout
+#       A dropdown value may be followed by \x1f and a tip for the user, shown
+#       beside it in the list: emit_values "20\n40\x1fNeeds good cooling"
 #   set <path> <value> :
 #       Apply <value> (positional parameter $5) to the setting.
 #   button <path> :
@@ -53,6 +55,9 @@ AIR_FIRMWARE_TYPE="${AIR_FIRMWARE_TYPE:-wfb}"
 # Called after the current value has been printed.
 #   emit_values "1\n20\n25\n30"        – static list / range
 #   emit_values_cmd <command> [args]   – dynamic values from a command
+# A dropdown option may carry a tip after \x1f: the menu shows it in a small card
+# beside the option while it is selected in the list (write % as %%):
+#   emit_values "raw\nboth\x1fNeeds a fast SD card"
 emit_values()     { printf '\x1e'"$1"; }
 emit_values_cmd() { printf '\x1e'; "$@"; }
 
@@ -425,7 +430,8 @@ case "$@" in
 #              "auto" or "<index> (<MHz> MHz)", set takes the first word
 #   frame_change  owned by the air unit: GET /api/v1/frame-change
 #              (.frame_change), POST /api/v1/frame-change?mode=<0|1|2>; shown
-#              as "<mode> (<what it does>)", set takes the first word
+#              as the mode, what it does is the option's tip; set takes the
+#              first word
 
     "get air artosyn bandwidth")
         echo 20
@@ -440,8 +446,8 @@ case "$@" in
         emit_values "auto\n24 (5770 MHz)\n25 (5805 MHz)\n26 (5878 MHz)"  # integrator: GET /api/v1/channel's channel/table_mhz
         ;;
     "get air artosyn frame_change")
-        echo "1 (most throughput)"
-        emit_values "1 (most throughput)\n2 (low latency)\n0 (chip default)"  # integrator: GET /api/v1/frame-change's frame_change
+        echo "1"                                    # integrator: GET /api/v1/frame-change's frame_change
+        emit_values "1\x1fLong radio cycle (8 ms): the most video bitrate\n2\x1fShort radio cycle (4.7 ms): ~8 ms less latency, ~15%% less bitrate\n0\x1fThe chip's own cycle (5.6 ms): less bitrate and more latency than 2"
         ;;
 
     "set air artosyn bandwidth"*)   : ;;
@@ -519,7 +525,7 @@ case "$@" in
         ;;
     "get gs system dvr_mode"*)
         echo "raw"
-        emit_values "raw\nreencode\nboth"
+        emit_values "raw\x1fThe video exactly as the drone sends it: best quality, no OSD.\nreencode\x1fThe goggles' picture, with the OSD, encoded again: a little softer than raw.\nboth\x1fRecords both files at once (_raw and _reenc). Needs a fast card: at least V30."
         ;;
     "get gs system dvr_max_size"*)
         echo -n "40"                # will be multiplied by 100

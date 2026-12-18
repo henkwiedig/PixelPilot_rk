@@ -32,6 +32,7 @@ typedef struct {
     colstack_t *       cs;
     const char *       param;       /* bound gsmenu.sh param (for external reflect) */
     lv_obj_t *         label;       /* main text label (measured for autofit)    */
+    char *             tip;         /* shown beside the row while focused, or NULL; owned */
     /* submenu */
     colstack_builder_t builder;
     void *             user;
@@ -48,7 +49,7 @@ typedef struct {
     int                streak;      /* quick successive adjustments so far       */
     /* dropdown */
     lv_obj_t *         value_lbl;   /* the "current value" text on the row      */
-    char *             options;     /* '\n' separated, owned                    */
+    char *             options;     /* '\n' separated, with their tips, owned   */
     int                sel;
     /* radio */
     lv_obj_t *         owner;       /* dropdown row this radio option belongs to */
@@ -85,7 +86,74 @@ struct colstack {
     int         vis_from;     /* colstack_limit_visible: never show columns before */
     int         vis_max;      /*   this index, and at most this many (0 = all)     */
     bool        dock_right;   /* columns packed against the right edge            */
+    lv_obj_t *  tip;          /* the tip card, created when first needed          */
+    lv_obj_t *  tip_lbl;
+    bool        tip_pending;  /* a tip_update is queued                           */
 };
+
+/* ── tip card ──────────────────────────────────────────────────────────────── */
+
+#define CS_TIP_MAX_W 400
+
+/* Show the tip of the top column's focused row right of that column, level with
+ * the row, or hide the card. It is the stack's last flex child, so it follows
+ * the column's width and the stack's horizontal scrolling by itself; only its
+ * height on the screen is set here. */
+static void tip_update(void * p)
+{
+    colstack_t * cs = p;
+    cs->tip_pending = false;
+
+    lv_obj_t * body = cs->cols[cs->depth - 1].body;
+    lv_obj_t * row  = lv_group_get_focused(cs->cols[cs->depth - 1].group);
+    cs_item_t * it  = row && lv_obj_get_parent(row) == body ? lv_obj_get_user_data(row) : NULL;
+    if(!it || !it->tip) {
+        if(cs->tip) lv_obj_add_flag(cs->tip, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    if(!cs->tip) {
+        cs->tip = lv_obj_create(cs->stack);
+        lv_obj_set_size(cs->tip, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_color(cs->tip, lv_color_hex(0x232a37), 0);
+        lv_obj_set_style_bg_opa(cs->tip, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(cs->tip, 6, 0);
+        lv_obj_set_style_border_width(cs->tip, 4, 0);
+        lv_obj_set_style_border_side(cs->tip, LV_BORDER_SIDE_LEFT, 0);
+        lv_obj_set_style_border_color(cs->tip, lv_color_hex(0x4c60d8), 0);
+        lv_obj_set_style_pad_hor(cs->tip, 12, 0);
+        lv_obj_set_style_pad_ver(cs->tip, 10, 0);
+        lv_obj_clear_flag(cs->tip, LV_OBJ_FLAG_SCROLLABLE);
+        cs->tip_lbl = lv_label_create(cs->tip);
+        lv_label_set_long_mode(cs->tip_lbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_max_width(cs->tip_lbl, CS_TIP_MAX_W, 0);
+        lv_obj_set_style_text_font(cs->tip_lbl, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(cs->tip_lbl, lv_color_hex(0xf2f4f8), 0);
+    }
+    if(strcmp(lv_label_get_text(cs->tip_lbl), it->tip) != 0) lv_label_set_text(cs->tip_lbl, it->tip);
+    lv_obj_move_foreground(cs->tip);      /* behind the columns pushed since */
+    lv_obj_remove_flag(cs->tip, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_update_layout(cs->stack);
+
+    lv_area_t ra, sa;
+    lv_obj_get_coords(row, &ra);
+    lv_obj_get_content_coords(cs->stack, &sa);
+    int32_t y = ra.y1 - sa.y1, max = lv_area_get_height(&sa) - lv_obj_get_height(cs->tip);
+    if(y > max) y = max;
+    if(y < 0)   y = 0;
+    lv_obj_set_style_translate_y(cs->tip, y, 0);
+    lv_obj_scroll_to_view(cs->tip, LV_ANIM_ON);
+}
+
+/* Deferred: the focus changes while columns are being built, popped or cleared,
+ * and the row's place is only known once that is through. */
+static void tip_schedule(colstack_t * cs)
+{
+    if(cs->tip_pending) return;
+    cs->tip_pending = lv_async_call(tip_update, cs) == LV_RESULT_OK;
+}
+
+static void tip_event_cb(lv_event_t * e) { tip_schedule(lv_event_get_user_data(e)); }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
 
@@ -144,6 +212,7 @@ static lv_obj_t * make_column(colstack_t * cs, const char * title)
     lv_obj_set_style_border_width(body, 0, 0);
     lv_obj_set_style_pad_all(body, 6, 0);
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_add_event_cb(body, tip_event_cb, LV_EVENT_SCROLL, cs);   /* the tip stays level with its row */
 
     lv_obj_set_user_data(col, body);
     return col;
@@ -195,6 +264,7 @@ lv_obj_t * colstack_push(colstack_t * cs, const char * title)
     lv_indev_set_group(indev_drv, grp);
     lv_obj_scroll_to_view(col, LV_ANIM_ON);
     refresh_active_styling(cs);
+    tip_schedule(cs);
     return body;
 }
 
@@ -225,6 +295,7 @@ void colstack_pop(colstack_t * cs)
     lv_indev_set_group(indev_drv, cs->cols[cs->depth - 1].group);
     lv_obj_scroll_to_view(cs->cols[cs->depth - 1].col, LV_ANIM_ON);
     refresh_active_styling(cs);
+    tip_schedule(cs);
 
     if(cs->cols[cs->depth - 1].on_reveal) {
         cs_reveal_t * r = malloc(sizeof(*r));
@@ -455,7 +526,10 @@ static void item_key_cb(lv_event_t * e)
                 char * save = NULL;
                 lv_obj_t * sel_row = NULL;
                 for(char * tok = strtok_r(opts, "\n", &save); tok; tok = strtok_r(NULL, "\n", &save)) {
+                    char * tip = strchr(tok, COLSTACK_TIP_SEP);
+                    if(tip) *tip++ = '\0';
                     lv_obj_t * r = colstack_add_action(cs, body, NULL, tok);
+                    colstack_set_tip(r, tip);
                     cs_item_t * ri = lv_obj_get_user_data(r);
                     ri->role  = CS_RADIO;
                     ri->index = idx;
@@ -521,7 +595,7 @@ static void item_key_cb(lv_event_t * e)
 static void item_delete_cb(lv_event_t * e)
 {
     cs_item_t * it = lv_event_get_user_data(e);
-    if(it) { free(it->options); free(it); }
+    if(it) { free(it->options); free(it->tip); free(it); }
 }
 
 /* ── row construction ──────────────────────────────────────────────────────── */
@@ -572,6 +646,7 @@ static lv_obj_t * base_row(colstack_t * cs, lv_obj_t * col, const char * icon,
     lv_group_add_obj(grp, row);
     lv_obj_add_event_cb(row, item_key_cb, LV_EVENT_KEY, it);
     lv_obj_add_event_cb(row, item_delete_cb, LV_EVENT_DELETE, it);
+    lv_obj_add_event_cb(row, tip_event_cb, LV_EVENT_FOCUSED, cs);
 
     if(out_it) *out_it = it;
     return row;
@@ -681,7 +756,12 @@ lv_obj_t * colstack_add_dropdown(colstack_t * cs, lv_obj_t * col, const char * i
         char * tmp = strdup(options ? options : "");
         char * save = NULL; int i = 0; const char * chosen = "";
         for(char * t = strtok_r(tmp, "\n", &save); t; t = strtok_r(NULL, "\n", &save), i++)
-            if(i == sel) { chosen = t; break; }
+            if(i == sel) {
+                char * tip = strchr(t, COLSTACK_TIP_SEP);
+                if(tip) *tip = '\0';
+                chosen = t;
+                break;
+            }
         lv_label_set_text(val, chosen);
         /* chosen points into tmp; copy before free */
         char buf[64]; strncpy(buf, lv_label_get_text(val), sizeof(buf) - 1); buf[sizeof(buf)-1] = 0;
@@ -743,6 +823,15 @@ void colstack_set_slider_live(lv_obj_t * row, void (*on_live)(void * ctx, const 
 {
     cs_item_t * it = lv_obj_get_user_data(row);
     if(it) { it->on_live = on_live; it->live_ctx = ctx; }
+}
+
+void colstack_set_tip(lv_obj_t * row, const char * tip)
+{
+    cs_item_t * it = lv_obj_get_user_data(row);
+    if(!it) return;
+    free(it->tip);
+    it->tip = tip && *tip ? strdup(tip) : NULL;
+    tip_schedule(it->cs);   /* the row may have the focus already */
 }
 
 void colstack_set_row_value(lv_obj_t * row, const char * text)

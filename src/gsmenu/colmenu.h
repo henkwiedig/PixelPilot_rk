@@ -50,6 +50,9 @@ typedef struct colmenu_item {
     void (*on_activate)(void);              /* COLMENU_ACTION                    */
     bool (*available)(void);                /* optional: hide the row when false (e.g. hardware absent) */
     bool                        dev_only;   /* shown only in developer mode (colmenu_developer()) */
+    const char *                tip;        /* optional: short note beside the row while it has the focus
+                                             * (not on LABEL and VALUE rows, which never get it).
+                                             * Tips of a dropdown's options come from gsmenu.sh */
 } colmenu_item_t;
 
 /* Handle passed to a dynamic page's build() so it can emit rows at runtime. */
@@ -158,7 +161,8 @@ lv_obj_t *        colmenu_emit_body(colmenu_emit_t * e);
 void         colmenu_set_root_back(void (*cb)(void * ctx), void * ctx); /* Back at root */
 
 /* Read gsmenu.sh directly (for dynamic builders): malloc'd value or NULL;
- * *opts (optional) = malloc'd blob after the 0x1e separator. */
+ * *opts (optional) = malloc'd blob after the 0x1e separator (an option line may
+ * carry a tip after 0x1f, see colstack_add_dropdown). */
 char * colmenu_get(const char * type, const char * page, const char * param, char ** opts);
 
 #ifdef __cplusplus

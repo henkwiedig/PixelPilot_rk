@@ -70,7 +70,10 @@ lv_obj_t * colstack_add_slider(colstack_t * cs, lv_obj_t * col, const char * ico
                                int precision, int display_scale);
 
 /* A dropdown that opens a radio list in a NEW column (the requested behaviour).
- * `options` is a '\n'-separated list; `sel` is the initially selected index. */
+ * `options` is a '\n'-separated list; `sel` is the initially selected index. An
+ * option may be followed by COLSTACK_TIP_SEP and a tip (see colstack_set_tip),
+ * shown beside it in that list. */
+#define COLSTACK_TIP_SEP '\x1f'
 lv_obj_t * colstack_add_dropdown(colstack_t * cs, lv_obj_t * col, const char * icon,
                                  const char * text, const char * options, int sel);
 
@@ -101,6 +104,10 @@ void colstack_reflect_switch(colstack_t * cs, const char * param, bool on);
  * is cancelled — for live-preview effects (e.g. DRM video scaling). */
 void colstack_set_slider_live(lv_obj_t * row, void (*on_live)(void * ctx, const char * value),
                               void * ctx);
+
+/* A short note shown in a small card beside the row while the row has the focus
+ * (NULL = none). The text is copied. */
+void colstack_set_tip(lv_obj_t * row, const char * tip);
 
 /* Show a (dim) current value on the right of a submenu or action row. */
 void colstack_set_row_value(lv_obj_t * row, const char * text);

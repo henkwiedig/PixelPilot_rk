@@ -506,7 +506,10 @@ static const colmenu_item_t air_tel_items[] = {
     { .kind=COLMENU_DROPDOWN, .label="Router",      .param="router", .mode_mask=COLMENU_MODE_WFB },
     { .kind=COLMENU_LABEL,    .label="MSPOSD Settings", .mode_mask=COLMENU_MODE_WFB },
     { .kind=COLMENU_SLIDER,   .label="OSD FPS",     .param="osd_fps", .mode_mask=COLMENU_MODE_WFB },
-    { .kind=COLMENU_SWITCH,   .label="GS Rendering", .param="gs_rendering" },
+    { .kind=COLMENU_SWITCH,   .label="GS Rendering", .param="gs_rendering",
+      .tip="On: the drone sends its OSD to the goggles, which draw it (turn on "
+           "GS Rendering in System Settings > Display too). Off: the drone draws "
+           "it into the video." },
 };
 static const colmenu_page_t air_tel_page = { "Telemetry", "air", "telemetry", air_tel_items, 5 };
 
@@ -740,12 +743,24 @@ static const colmenu_item_t sys_audio_items[] = {
 };
 static const colmenu_page_t sys_audio_page = { "Audio", "gs", "system", sys_audio_items, 3 };
 static const colmenu_item_t sys_display_items[] = {
-    { .kind=COLMENU_SWITCH,   .icon=LV_SYMBOL_SETTINGS, .label="GS Rendering",   .param="gs_rendering" },
+    /* Artosyn air units always send the MSP OSD, WFB-NG/APFPV ones only with
+     * the air's own GS Rendering on (air_tel_items). */
+    { .kind=COLMENU_SWITCH,   .icon=LV_SYMBOL_SETTINGS, .label="GS Rendering",   .param="gs_rendering",
+      .tip="Draws the flight controller's OSD on the goggles. On WFB-NG and APFPV "
+           "the drone has to send it: turn on GS Rendering in Drone Settings > "
+           "Telemetry too. Artosyn drones always send it." },
     { .kind=COLMENU_DROPDOWN, .icon=LV_SYMBOL_SETTINGS, .label="Connector",      .param="connector" },
     { .kind=COLMENU_DROPDOWN, .icon=LV_SYMBOL_SETTINGS, .label="Resolution",     .param="resolution", .on_change=notify_restart },
-    /* 0 = least latency, most dropped frames; 5 = fewest drops, ~5 ms more. */
+    /* 0 = least latency, most dropped frames; 5 = fewest drops, ~8 ms more;
+     * 6, 7 = 5 + a fixed 8 / 17 ms. The tip's numbers are the bench's
+     * (vsync_lock.cpp, kSmoothness). */
     { .kind=COLMENU_SLIDER,   .icon=LV_SYMBOL_SETTINGS, .label="Smoothness",     .param="vsync_smoothness",
-      .on_change=on_smoothness, .on_live=on_smoothness, .available=smoothness_available },
+      .on_change=on_smoothness, .on_live=on_smoothness, .available=smoothness_available,
+      .tip="How long each frame waits before it is shown, so late frames still "
+           "make it. Lower: less latency, but more late frames are dropped "
+           "(stutter). Up to 5 each step waits ~1.5 ms longer; 0 drops ~8x as "
+           "many frames as 4 (default). 6 and 7 wait a fixed 8 / 17 ms more: "
+           "almost no drops." },
     { .kind=COLMENU_SLIDER,   .icon=LV_SYMBOL_SETTINGS, .label="Video scale factor", .precision=2, .param="video_scale", .on_change=on_video_scale, .on_live=on_video_scale, ROCKCHIP_ONLY },
     { .kind=COLMENU_SWITCH,   .icon=LV_SYMBOL_SETTINGS, .label="Live Colortrans", .param="gs_live_colortrans", .on_change=on_live_colortrans, ROCKCHIP_ONLY },
     /* --front-buffer: RGA copy into the scanned-out buffer, no vblank wait,
@@ -772,7 +787,10 @@ static const colmenu_page_t sys_dvr_page = { "DVR", "gs", "system", sys_dvr_item
  * and write. The Target dropdown's options are the discovered clients, with
  * "Auto" (pick whoever shows up) as the first entry. */
 static const colmenu_item_t restream_items[] = {
-    { .kind=COLMENU_SWITCH,   .icon=LV_SYMBOL_WIFI, .label="Enabled", .param="restream_enabled" },
+    { .kind=COLMENU_SWITCH,   .icon=LV_SYMBOL_WIFI, .label="Enabled", .param="restream_enabled",
+      .tip="Sends the live video on to a phone or laptop on the goggles' WiFi "
+           "hotspot or USB, as RTP to its UDP port 5600. Off again after every "
+           "restart." },
     { .kind=COLMENU_DROPDOWN, .icon=LV_SYMBOL_WIFI, .label="Target",  .param="restream_target"  },
 };
 static const colmenu_page_t sys_restream_page = { "Restream", "gs", "system", restream_items, 2 };

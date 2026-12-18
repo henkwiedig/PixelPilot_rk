@@ -127,8 +127,9 @@ char * colmenu_get(const char * type, const char * page, const char * param, cha
         return strdup(restream_get_enabled() ? "1" : "0");
     }
     if(strcmp(param, "restream_target") == 0) {
-        /* scan_clients already returns the dropdown's option list: "Auto" followed
-         * by one discovered/pinned IP per line. Empty manual ip == auto-discover. */
+        /* scan_clients already returns the dropdown's option list: "Auto" (with
+         * its tip after \x1f) followed by one discovered/pinned IP per line.
+         * Empty manual ip == auto-discover. */
         if(opts) {
             char clients[1024] = {0};
             restream_scan_clients(clients, sizeof(clients));
@@ -567,8 +568,11 @@ static int option_index(const char * options, const char * value)
 {
     if(!options || !value) return 0;
     char * tmp = strdup(options); char * save = NULL; int i = 0;
-    for(char * t = strtok_r(tmp, "\n", &save); t; t = strtok_r(NULL, "\n", &save), i++)
+    for(char * t = strtok_r(tmp, "\n", &save); t; t = strtok_r(NULL, "\n", &save), i++) {
+        char * tip = strchr(t, COLSTACK_TIP_SEP);
+        if(tip) *tip = '\0';
         if(strcmp(t, value) == 0) { free(tmp); return i; }
+    }
     free(tmp);
     return 0;
 }
@@ -1143,6 +1147,7 @@ static void build_page(colstack_t * cs, lv_obj_t * body, const colmenu_page_t * 
         /* Skip items that don't match the current RX mode or hardware. */
         if(!item_shown(it)) continue;
 
+        lv_obj_t * row = NULL;
         switch(it->kind) {
         case COLMENU_LABEL:
             colstack_add_title(cs, body, it->label);
@@ -1156,12 +1161,12 @@ static void build_page(colstack_t * cs, lv_obj_t * body, const colmenu_page_t * 
         }
 
         case COLMENU_SUBMENU:
-            colstack_add_submenu(cs, body, it->icon, it->label, submenu_builder, (void *)it->sub);
+            row = colstack_add_submenu(cs, body, it->icon, it->label, submenu_builder, (void *)it->sub);
             break;
 
         case COLMENU_SWITCH: {
             char * v = colmenu_get(pg->type, pg->page, it->param, NULL);
-            lv_obj_t * row = colstack_add_switch(cs, body, it->icon, it->label, v && atoi(v));
+            row = colstack_add_switch(cs, body, it->icon, it->label, v && atoi(v));
             free(v);
             bind_row(row, pg, it);
             break;
@@ -1172,9 +1177,9 @@ static void build_page(colstack_t * cs, lv_obj_t * body, const colmenu_page_t * 
             double dv = v ? atof(v) : 0, dmin = 0, dmax = 100;
             if(opts) sscanf(opts, "%lf %lf", &dmin, &dmax);
             double f = pow(10, it->precision);
-            lv_obj_t * row = colstack_add_slider(cs, body, it->icon, it->label,
-                                                 (int32_t)(dmin * f), (int32_t)(dmax * f),
-                                                 (int32_t)(dv * f), it->precision, it->display_scale);
+            row = colstack_add_slider(cs, body, it->icon, it->label,
+                                      (int32_t)(dmin * f), (int32_t)(dmax * f),
+                                      (int32_t)(dv * f), it->precision, it->display_scale);
             free(v); free(opts);
             bind_row(row, pg, it);
             break;
@@ -1183,15 +1188,15 @@ static void build_page(colstack_t * cs, lv_obj_t * body, const colmenu_page_t * 
             char * opts = NULL;
             char * v = colmenu_get(pg->type, pg->page, it->param, &opts);
             int sel = option_index(opts, v);
-            lv_obj_t * row = colstack_add_dropdown(cs, body, it->icon, it->label,
-                                                   opts ? opts : "", sel);
+            row = colstack_add_dropdown(cs, body, it->icon, it->label,
+                                        opts ? opts : "", sel);
             free(v); free(opts);
             bind_row(row, pg, it);
             break;
         }
         case COLMENU_TEXT: {
             char * v = colmenu_get(pg->type, pg->page, it->param, NULL);
-            lv_obj_t * row = colstack_add_action(cs, body, it->icon, it->label);
+            row = colstack_add_action(cs, body, it->icon, it->label);
             lv_obj_t * val = lv_label_create(row);
             lv_label_set_text(val, v ? v : "");
             lv_obj_set_style_text_color(val, lv_color_hex(0x4c60d8), 0);
@@ -1204,11 +1209,12 @@ static void build_page(colstack_t * cs, lv_obj_t * body, const colmenu_page_t * 
             break;
         }
         case COLMENU_ACTION: {
-            lv_obj_t * row = colstack_add_action(cs, body, it->icon, it->label);
+            row = colstack_add_action(cs, body, it->icon, it->label);
             colstack_set_action(row, static_action_cb, (void *)it);
             break;
         }
         }
+        if(row && it->tip) colstack_set_tip(row, it->tip);
     }
     colstack_autofit(cs);
     colstack_ensure_escapable(cs);        /* an all-caption static page mustn't strand Back */
