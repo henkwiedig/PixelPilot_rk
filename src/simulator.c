@@ -8,6 +8,7 @@
 #include "lvgl/lvgl.h"
 #include "menu.h"
 #include "input.h"
+#include "gsmenu/colmenu.h"   /* colmenu_set_developer() */
 #include "gsmenu/helper.h"
 #include "osd.h"
 
@@ -85,7 +86,8 @@ int main(int argc, char **argv)
     /* The real OSD engine runs in the sim: --osd-config picks the layout (it is
      * also what the OSD editor saves to), --assets the icon dir (the layout's
      * assets_dir points at the device install path), --res the screen size,
-     * --osd-size the OSD size to start with (the menu changes it live). */
+     * --osd-size the OSD size to start with (the menu changes it live),
+     * --developer starts in developer mode (and its OSD layout). */
     const char * osd_config = NULL;
     char assets[1024] = "./src/icons";
     int width = 1920, height = 1080;
@@ -94,9 +96,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--assets") && i + 1 < argc) snprintf(assets, sizeof(assets), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--res") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &width, &height);
         else if (!strcmp(argv[i], "--osd-size") && i + 1 < argc && osd_set_size(argv[i + 1])) i++;
+        else if (!strcmp(argv[i], "--developer")) colmenu_set_developer(true);
         else {
             fprintf(stderr, "usage: %s [--osd-config <file>] [--assets <dir>] [--res WxH] "
-                            "[--osd-size small|medium|large]\n", argv[0]);
+                            "[--osd-size small|medium|large] [--developer]\n", argv[0]);
             return 1;
         }
     }

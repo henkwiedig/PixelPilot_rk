@@ -58,6 +58,12 @@ void osd_engine_start(struct lv_obj_t *parent, int screen_w, int screen_h,
 // OSD (call with the OSD lock held, as menu callbacks are). False for an
 // unknown name.
 bool osd_set_size(const char *name);
+// Developer mode's OSD layout: on = osd-developer.json next to the --osd-config
+// file osd.json (any <name>.json: <name>-developer.json), where there is one;
+// off = the --osd-config file again. Before osd_engine_start it picks the layout
+// to start with; afterwards it reloads the OSD (OSD lock held, as menu callbacks
+// are). The menu's developer mode calls it (colmenu_set_developer).
+void osd_set_developer_layout(bool on);
 // The lock serialising all LVGL work: the render loop (tick + lv_task_handler, which
 // runs the menu callbacks) and the fact processor thread. Not recursive.
 void osd_lock(void);

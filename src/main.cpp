@@ -2572,8 +2572,10 @@ void printHelp() {
     "    --wfb-api-host         - Host or IP of wfb-server for cli statistics. (Default: 127.0.0.1)\n"
     "\n"
     "    --developer            - Start the menu in developer mode: it also shows the\n"
-    "                             developer-only settings (Enter 7x on System Settings ->\n"
-    "                             Version switches it on from the menu)\n"
+    "                             developer-only settings, and the OSD the layout\n"
+    "                             <name>-developer.json next to the --osd-config <name>.json\n"
+    "                             if there is one (Enter 7x on System Settings -> Version\n"
+    "                             switches it on from the menu)\n"
     "\n"
     "    --version              - Show program version\n"
     "\n", APP_VERSION_MAJOR, APP_VERSION_MINOR

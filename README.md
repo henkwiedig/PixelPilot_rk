@@ -214,6 +214,11 @@ Layouts are written for the medium OSD size. GS > System Settings > Display > OS
 icons, box and chart sizes, and every distance from a widget's anchor, so a layout keeps its
 shape. The flight controller's MSP OSD and full-screen widgets keep their size.
 
+A second layout for developer mode can sit next to the `--osd-config` file: `osd-developer.json`
+beside `osd.json` (any `<name>.json`: `<name>-developer.json`). Switching developer mode on in the
+menu (or starting with `--developer`) shows it, switching it off goes back; without such a file the
+OSD stays as it is. The OSD editor edits whichever of the two is showing.
+
 OSD is described as an array of widgets which may subscribe to fact updates (they receive each fact
 update they subscribe to) and those widgets are periodically rendered on the screen (in the order they
 declared in config). So the goal is that widgets would decide how they should be rendered based on

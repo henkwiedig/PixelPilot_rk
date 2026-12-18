@@ -3,6 +3,7 @@
 #include "styles.h"        /* dark theme styles for the keyboard */
 #include "../input.h"      /* control_mode for text entry */
 #include "../menu.h"       /* menu_is_recording() */
+#include "../osd.h"        /* osd_set_developer_layout() */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1269,7 +1270,12 @@ void colmenu_set_drone_detected(bool detected)
 }
 bool colmenu_drone_detected(void) { return g_drone_detected; }
 
-void colmenu_set_developer(bool on) { g_developer = on; }
+/* Also the OSD's layout: developer mode shows osd-developer.json where there is one. */
+void colmenu_set_developer(bool on)
+{
+    g_developer = on;
+    osd_set_developer_layout(on);
+}
 bool colmenu_developer(void) { return g_developer; }
 
 void colmenu_init(lv_obj_t * parent) { g_cs = colstack_create(parent); }

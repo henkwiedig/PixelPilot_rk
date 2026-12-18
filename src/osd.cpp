@@ -3411,6 +3411,15 @@ public:
 	int screenW() const { return screen_w_; }
 	int screenH() const { return screen_h_; }
 	const std::string& configPath() const { return config_path_; }
+	// Switch to another layout file (developer mode's): the running layout stays
+	// when the new one can't be read. Returns the error, if any.
+	std::string open(const std::string& path) {
+		std::string old = config_path_;
+		config_path_ = path;
+		std::string err = load(true);
+		if (!err.empty()) config_path_ = old;
+		return err;
+	}
 	bool dirty() const { return dirty_; }
 	void markSaved() { dirty_ = false; }
 
@@ -3633,6 +3642,28 @@ int osd_thread_signal;
 
 static Osd *g_osd = nullptr;  // Global for fact processor thread
 
+// Developer mode's layout (osd_set_developer_layout): osd-developer.json next to
+// the --osd-config file osd.json, the same name pixelpilot.sh's images use.
+static std::string g_osd_config;            // --osd-config
+static bool g_developer_layout = false;     // LVGL thread (OSD lock)
+
+static std::string developerConfig(const std::string& path) {
+	size_t slash = path.find_last_of('/');
+	size_t dot = path.find_last_of('.');
+	if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) dot = path.size();
+	return path.substr(0, dot) + "-developer" + path.substr(dot);
+}
+
+// The layout file to show: developer mode's where there is one.
+static std::string activeConfig() {
+	if (g_developer_layout && !g_osd_config.empty()) {
+		std::string dev = developerConfig(g_osd_config);
+		std::error_code ec;
+		if (std::filesystem::exists(dev, ec)) return dev;
+	}
+	return g_osd_config;
+}
+
 void factProcessorLoop() {
 	pthread_setname_np(pthread_self(), "OSD-FactProc");
 	spdlog::info("OSD fact processor thread started");
@@ -3683,9 +3714,11 @@ extern "C" void osd_engine_start(lv_obj_t *parent, int screen_w, int screen_h,
 	lv_obj_clear_flag(osd_cont, LV_OBJ_FLAG_SCROLLABLE);
 	lv_obj_set_style_text_font(osd_cont, g_osd_size->font, LV_PART_MAIN);  // inherited by every label
 
+	g_osd_config = config_path ? config_path : "";
+	std::string layout = activeConfig();
+	if (layout != g_osd_config) spdlog::info("OSD layout: {} (developer mode)", layout);
 	Osd *osd = new Osd;
-	osd->init(osd_cont, screen_w, screen_h, config_path ? config_path : "",
-	          assets_override ? assets_override : "");
+	osd->init(osd_cont, screen_w, screen_h, layout, assets_override ? assets_override : "");
 
 	g_osd = osd;  // Store for fact processor thread
 	// Start fact processor thread (runs continuously, independent of rendering)
@@ -3704,6 +3737,22 @@ extern "C" bool osd_set_size(const char* name) {
 		return true;
 	}
 	return false;
+}
+
+extern "C" void osd_set_developer_layout(bool on) {
+	g_developer_layout = on;
+	if (!g_osd) return;  // not started yet: osd_engine_start picks it
+	std::string path = activeConfig();
+	if (path == g_osd->configPath()) return;  // no developer layout here
+	if (g_osd->dirty()) {  // the editor asks before it can be left, so hardly ever
+		spdlog::warn("OSD layout: unsaved changes in {}, not switching to {}", g_osd->configPath(), path);
+		return;
+	}
+	std::string err = g_osd->open(path);
+	if (err.empty())
+		spdlog::info("OSD layout: {}", path);
+	else
+		spdlog::error("OSD layout: keeping {}: {}", g_osd->configPath(), err);
 }
 
 extern "C" void osd_lock(void) { lvgl_mutex.lock(); }
