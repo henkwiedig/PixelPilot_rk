@@ -100,6 +100,14 @@ static void on_video_scale(const char * value)
 #endif
 }
 
+/* OSD Size: the goggles' own OSD rebuilt at once at the new size (osd_set_size);
+ * gsmenu.sh keeps it in /etc/default/pixelpilot (PIXELPILOT_OSD_SIZE) for the
+ * next start. Menu callbacks run with the OSD lock held, as it needs. */
+static void on_osd_size(const char * value)
+{
+    if(value && !osd_set_size(value)) printf("unknown OSD size %s\n", value);
+}
+
 /* Smoothness: the vsync lock's quantile + margin limit + extra wait (VsyncLock::smoothness),
  * applied live as the slider moves; gsmenu.sh keeps the level in
  * /etc/default/pixelpilot (PIXELPILOT_VSYNC_SMOOTHNESS) for the next start.
@@ -749,6 +757,11 @@ static const colmenu_item_t sys_display_items[] = {
       .tip="Draws the flight controller's OSD on the goggles. On WFB-NG and APFPV "
            "the drone has to send it: turn on GS Rendering in Drone Settings > "
            "Telemetry too. Artosyn drones always send it." },
+    { .kind=COLMENU_DROPDOWN, .icon=LV_SYMBOL_SETTINGS, .label="OSD Size",       .param="osd_size",
+      .on_change=on_osd_size,
+      .tip="Size of the goggles' own OSD (link, latency, recording, ...): text, "
+           "icons and spacing grow or shrink together. The flight controller's "
+           "OSD keeps its size." },
     { .kind=COLMENU_DROPDOWN, .icon=LV_SYMBOL_SETTINGS, .label="Connector",      .param="connector" },
     { .kind=COLMENU_DROPDOWN, .icon=LV_SYMBOL_SETTINGS, .label="Resolution",     .param="resolution", .on_change=notify_restart },
     /* 0 = least latency, most dropped frames; 5 = fewest drops, ~8 ms more;
@@ -767,7 +780,8 @@ static const colmenu_item_t sys_display_items[] = {
      * may tear. The buffer is set up with the decoder, so it needs a restart. */
     { .kind=COLMENU_SWITCH,   .icon=LV_SYMBOL_SETTINGS, .label="Front Buffer",   .param="gs_front_buffer", .on_change=notify_restart, ROCKCHIP_ONLY },
 };
-static const colmenu_page_t sys_display_page = { "Display", "gs", "system", sys_display_items, 7 };
+static const colmenu_page_t sys_display_page = { "Display", "gs", "system", sys_display_items,
+                                                 sizeof(sys_display_items) / sizeof(sys_display_items[0]) };
 static const colmenu_item_t sys_dvr_items[] = {
     { .kind=COLMENU_SWITCH,   .label="Enabled",           .param="rec_enabled",          .on_change=on_rec_enabled },
     { .kind=COLMENU_DROPDOWN, .label="Mode",              .param="dvr_mode",             .on_change=on_dvr_mode },

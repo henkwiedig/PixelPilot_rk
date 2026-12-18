@@ -51,6 +51,13 @@ struct lv_obj_t;
 // never written back. Call with the OSD lock held (see osd_lock).
 void osd_engine_start(struct lv_obj_t *parent, int screen_w, int screen_h,
                       const char *config_path, const char *assets_override);
+// The OSD size: "small", "medium" (what layouts are written for) or "large".
+// Text, icons, fixed sizes and distances from the anchors scale together
+// (GS > System Settings > Display > OSD Size, --osd-size). Before
+// osd_engine_start it picks the size to start with; afterwards it rebuilds the
+// OSD (call with the OSD lock held, as menu callbacks are). False for an
+// unknown name.
+bool osd_set_size(const char *name);
 // The lock serialising all LVGL work: the render loop (tick + lv_task_handler, which
 // runs the menu callbacks) and the fact processor thread. Not recursive.
 void osd_lock(void);

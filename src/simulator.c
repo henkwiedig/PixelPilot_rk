@@ -84,7 +84,8 @@ int main(int argc, char **argv)
 
     /* The real OSD engine runs in the sim: --osd-config picks the layout (it is
      * also what the OSD editor saves to), --assets the icon dir (the layout's
-     * assets_dir points at the device install path), --res the screen size. */
+     * assets_dir points at the device install path), --res the screen size,
+     * --osd-size the OSD size to start with (the menu changes it live). */
     const char * osd_config = NULL;
     char assets[1024] = "./src/icons";
     int width = 1920, height = 1080;
@@ -92,8 +93,10 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--osd-config") && i + 1 < argc) osd_config = argv[++i];
         else if (!strcmp(argv[i], "--assets") && i + 1 < argc) snprintf(assets, sizeof(assets), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--res") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &width, &height);
+        else if (!strcmp(argv[i], "--osd-size") && i + 1 < argc && osd_set_size(argv[i + 1])) i++;
         else {
-            fprintf(stderr, "usage: %s [--osd-config <file>] [--assets <dir>] [--res WxH]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--osd-config <file>] [--assets <dir>] [--res WxH] "
+                            "[--osd-size small|medium|large]\n", argv[0]);
             return 1;
         }
     }

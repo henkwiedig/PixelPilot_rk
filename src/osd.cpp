@@ -17,6 +17,7 @@
 #include "osd.h"
 #include "osd.hpp"
 #include "osd_internal.hpp"
+#include "osd_pos.hpp"
 
 #include <pthread.h>
 #include <algorithm>
@@ -825,13 +826,51 @@ private:
 };
 
 //
+// OSD size (GS > System Settings > Display > OSD Size, --osd-size): the text
+// font, and with it every widget's icons, fixed sizes and distance from its
+// anchor, scaled together so a layout keeps its shape. Layouts are written for
+// medium. Full-screen things (the MSP OSD's character grid, msposd's surface,
+// the signal warning) don't change.
+//
+struct OsdSize {
+	const char* name;
+	const lv_font_t* font;
+	double scale;
+};
+static const OsdSize kOsdSizes[] = {
+	{"small",  &lv_font_montserrat_16, 16.0 / 20},
+	{"medium", &lv_font_montserrat_20, 1.0},
+	{"large",  &lv_font_montserrat_26, 26.0 / 20},
+};
+static const OsdSize* g_osd_size = &kOsdSizes[1];  // LVGL thread (OSD lock)
+
+static double osdScale() { return g_osd_size->scale; }
+// A layout size or distance, in pixels at the OSD size in use.
+static int S(double px) { return (int)lround(px * osdScale()); }
+
+// Icons grow with the OSD size: scaled from their top-left corner, the object
+// sized to the scaled image so the editor's outline and redraws cover all of
+// it. (LVGL 9.2's STRETCH align takes the object's size only when it is set,
+// so it would just crop.) Call after every lv_image_set_src().
+static void scaleIcon(lv_obj_t* img) {
+	if (osdScale() == 1.0) return;
+	const void* src = lv_image_get_src(img);
+	lv_image_header_t h;
+	if (!src || lv_image_decoder_get_info(src, &h) != LV_RESULT_OK || !h.w || !h.h) return;
+	lv_obj_set_size(img, S(h.w), S(h.h));
+	lv_image_set_inner_align(img, LV_IMAGE_ALIGN_TOP_LEFT);
+	lv_image_set_pivot(img, 0, 0);
+	lv_image_set_scale(img, (uint32_t)lround(LV_SCALE_NONE * osdScale()));
+}
+
+//
 // Widgets
 //
 
 class Widget {
 public:
-	Widget(int pos_x, int pos_y): pos_x(pos_x), pos_y(pos_y) {};
-	Widget(int pos_x, int pos_y, uint num_args): pos_x(pos_x), pos_y(pos_y) {
+	Widget(OsdPos pos_x, OsdPos pos_y): pos_x(pos_x), pos_y(pos_y) {};
+	Widget(OsdPos pos_x, OsdPos pos_y, uint num_args): pos_x(pos_x), pos_y(pos_y) {
 		for (auto i=0; i < num_args; i++) {
 			args.push_back(Fact());
 		}
@@ -881,10 +920,11 @@ public:
 	}
 
 protected:
-	int absX(int screen_w) const { return (screen_w + pos_x) % screen_w; }
-	int absY(int screen_h) const { return (screen_h + pos_y) % screen_h; }
+	// The configured x/y on this screen (osd_pos.hpp: from an edge or the center).
+	int absX(int screen_w) const { return pos_x.screen(screen_w, osdScale()); }
+	int absY(int screen_h) const { return pos_y.screen(screen_h, osdScale()); }
 
-	int pos_x, pos_y;
+	OsdPos pos_x, pos_y;
 	std::vector<Fact> args;
 	bool dirty = false;  // widget needs a redraw; set on setFact/clearFact, cleared in tick()
 };
@@ -892,7 +932,7 @@ protected:
 
 class TextWidget: public Widget {
 public:
-	TextWidget(int pos_x, int pos_y, std::string text): Widget(pos_x, pos_y), text(text) {};
+	TextWidget(OsdPos pos_x, OsdPos pos_y, std::string text): Widget(pos_x, pos_y), text(text) {};
 
 	void createLvObjects(lv_obj_t* parent, int screen_w, int screen_h) override {
 		lv_obj_t* label = lv_label_create(parent);
@@ -911,17 +951,18 @@ protected:
 
 class IconTextWidget: public Widget {
 public:
-	IconTextWidget(int pos_x, int pos_y, std::string icon_path, std::string text):
+	IconTextWidget(OsdPos pos_x, OsdPos pos_y, std::string icon_path, std::string text):
 		Widget(pos_x, pos_y), text(text), icon_path(std::move(icon_path)) {};
 
 	void createLvObjects(lv_obj_t* parent, int screen_w, int screen_h) override {
 		int ax = absX(screen_w), ay = absY(screen_h);
 		lv_icon = lv_image_create(parent);
-		lv_obj_set_pos(lv_icon, ax, ay - 20);
+		lv_obj_set_pos(lv_icon, ax, ay - S(20));
 		lv_image_set_src(lv_icon, icon_path.c_str());
+		scaleIcon(lv_icon);
 
 		lv_label = lv_label_create(parent);
-		lv_obj_set_pos(lv_label, ax + 40, ay - 20);
+		lv_obj_set_pos(lv_label, ax + S(40), ay - S(20));
 		lv_obj_set_style_bg_opa(lv_label, LV_OPA_TRANSP, LV_PART_MAIN);
 		lv_obj_set_style_border_width(lv_label, 0, LV_PART_MAIN);
 		lv_obj_set_style_pad_all(lv_label, 0, LV_PART_MAIN);
@@ -939,7 +980,7 @@ protected:
 
 class TplTextWidget: public Widget {
 public:
-    TplTextWidget(int pos_x, int pos_y, std::string tpl, uint num_args):
+    TplTextWidget(OsdPos pos_x, OsdPos pos_y, std::string tpl, uint num_args):
         Widget(pos_x, pos_y, num_args), tpl(tpl), num_args(num_args) {
         _tokens = tokenize(tpl);
     };
@@ -1141,17 +1182,18 @@ protected:
 
 class IconTplTextWidget: public TplTextWidget {
 public:
-	IconTplTextWidget(int pos_x, int pos_y, std::string icon_path, std::string tpl, uint num_args):
+	IconTplTextWidget(OsdPos pos_x, OsdPos pos_y, std::string icon_path, std::string tpl, uint num_args):
 		TplTextWidget(pos_x, pos_y, tpl, num_args), icon_path(std::move(icon_path)) {}
 
 	void createLvObjects(lv_obj_t* parent, int screen_w, int screen_h) override {
 		int ax = absX(screen_w), ay = absY(screen_h);
 		icon_obj = lv_image_create(parent);
-		lv_obj_set_pos(icon_obj, ax, ay - 20);
+		lv_obj_set_pos(icon_obj, ax, ay - S(20));
 		lv_image_set_src(icon_obj, icon_path.c_str());
+		scaleIcon(icon_obj);
 
 		lv_label = lv_label_create(parent);
-		lv_obj_set_pos(lv_label, ax + 40, ay - 20);
+		lv_obj_set_pos(lv_label, ax + S(40), ay - S(20));
 		lv_obj_set_style_bg_opa(lv_label, LV_OPA_TRANSP, LV_PART_MAIN);
 		lv_obj_set_style_border_width(lv_label, 0, LV_PART_MAIN);
 		lv_obj_set_style_pad_all(lv_label, 0, LV_PART_MAIN);
@@ -1174,7 +1216,7 @@ protected:
 
 class BoxWidget: public Widget {
 public:
-	BoxWidget(int pos_x, int pos_y, uint w, uint h, double r, double g, double b, double a, uint num_args):
+	BoxWidget(OsdPos pos_x, OsdPos pos_y, uint w, uint h, double r, double g, double b, double a, uint num_args):
 		Widget(pos_x, pos_y, num_args), w(w), h(h), r(r), g(g), b(b), a(a) {};
 
 	// "hide_when_undefined": hide the box while none of its facts has a
@@ -1201,7 +1243,7 @@ public:
 	void createLvObjects(lv_obj_t* parent, int screen_w, int screen_h) override {
 		box = lv_obj_create(parent);
 		lv_obj_set_pos(box, absX(screen_w), absY(screen_h));
-		lv_obj_set_size(box, w, h);
+		lv_obj_set_size(box, S(w), S(h));
 		lv_obj_set_style_bg_color(box, lv_color_make(
 			(uint8_t)(r * 255), (uint8_t)(g * 255), (uint8_t)(b * 255)), LV_PART_MAIN);
 		lv_obj_set_style_bg_opa(box, (lv_opa_t)(a * 255), LV_PART_MAIN);
@@ -1233,7 +1275,7 @@ private:
 // frame_colorcorrect.cpp) on the DVR re-encode path.
 class SignalWarningWidget: public Widget {
 public:
-	SignalWarningWidget(int pos_x, int pos_y, double threshold, double critical, uint num_facts,
+	SignalWarningWidget(OsdPos pos_x, OsdPos pos_y, double threshold, double critical, uint num_facts,
 	                    int average_ms = 0, bool rate_mode = false, double divisor = 1.0):
 		Widget(pos_x, pos_y, num_facts), threshold(threshold), critical(critical),
 		rate_divisor(divisor > 0.0 ? divisor : 1.0) {
@@ -1407,7 +1449,7 @@ public:
 		STATS_AVG
 	};
 
-	BarChartWidget(int pos_x, int pos_y, uint w, uint h, uint window_s, uint num_buckets, BarChartWidget::StatsField stats_field):
+	BarChartWidget(OsdPos pos_x, OsdPos pos_y, uint w, uint h, uint window_s, uint num_buckets, BarChartWidget::StatsField stats_field):
 		Widget(pos_x, pos_y, 0), w(w), h(h), window_ms(window_s * 1000), num_buckets(num_buckets), stats_field(stats_field),
 		stats(window_s * 1000, window_s * 1000 / num_buckets) {};
 
@@ -1420,7 +1462,7 @@ public:
 
 	void createLvObjects(lv_obj_t* parent, int screen_w, int screen_h) override {
 		lv_chart = lv_chart_create(parent);
-		lv_obj_set_size(lv_chart, w, h);
+		lv_obj_set_size(lv_chart, S(w), S(h));
 		lv_obj_set_pos(lv_chart, absX(screen_w), absY(screen_h));
 		lv_chart_set_type(lv_chart, LV_CHART_TYPE_BAR);
 		lv_chart_set_point_count(lv_chart, num_buckets);
@@ -1539,7 +1581,7 @@ private:
  */
 class PopupWidget: public Widget {
 public:
-	PopupWidget(int pos_x, int pos_y, uint timeout_ms, uint num_args) :
+	PopupWidget(OsdPos pos_x, OsdPos pos_y, uint timeout_ms, uint num_args) :
 		Widget(pos_x, pos_y, num_args), timeout_ms(timeout_ms) {}
 
 	void createLvObjects(lv_obj_t* parent, int screen_w, int screen_h) override {
@@ -1579,7 +1621,7 @@ public:
 			lv_obj_set_y((lv_obj_t*)obj, v);
 		});
 		lv_anim_set_var(&a_y, label);
-		lv_anim_set_values(&a_y, ay, ay - 150);
+		lv_anim_set_values(&a_y, ay, ay - S(150));
 		lv_anim_set_duration(&a_y, timeout_ms);
 		lv_anim_set_completed_cb(&a_y, [](lv_anim_t* a) {
 			lv_obj_delete((lv_obj_t*)a->var);
@@ -1605,8 +1647,8 @@ private:
 		lv_obj_set_style_bg_color(label, lv_color_black(), LV_PART_MAIN);
 		lv_obj_set_style_bg_opa(label, LV_OPA_50, LV_PART_MAIN);
 		lv_obj_set_style_border_width(label, 0, LV_PART_MAIN);
-		lv_obj_set_style_radius(label, 4, LV_PART_MAIN);
-		lv_obj_set_style_pad_all(label, 8, LV_PART_MAIN);
+		lv_obj_set_style_radius(label, S(4), LV_PART_MAIN);
+		lv_obj_set_style_pad_all(label, S(8), LV_PART_MAIN);
 	}
 
 	lv_obj_t* lv_parent = nullptr;
@@ -1621,7 +1663,7 @@ private:
 
 class DvrStatusWidget: public IconTextWidget {
 public:
-	DvrStatusWidget(int pos_x, int pos_y, std::string icon_path, std::string text) :
+	DvrStatusWidget(OsdPos pos_x, OsdPos pos_y, std::string icon_path, std::string text) :
 		IconTextWidget(pos_x, pos_y, std::move(icon_path), std::move(text)) {
 		args.push_back(Fact());
 	}
@@ -1667,7 +1709,7 @@ private:
 
 class VideoWidget: public IconTplTextWidget {
 public:
-  VideoWidget(int pos_x, int pos_y, uint window_size_ms, uint bucket_size_ms,
+  VideoWidget(OsdPos pos_x, OsdPos pos_y, uint window_size_ms, uint bucket_size_ms,
               std::string icon_path, std::string tpl, uint num_args) :
 		IconTplTextWidget(pos_x, pos_y, std::move(icon_path), tpl, num_args),
 		fps(window_size_ms, bucket_size_ms) {};
@@ -1692,7 +1734,7 @@ private:
 
 class VideoBitrateWidget: public IconTplTextWidget {
 public:
-  VideoBitrateWidget(int pos_x, int pos_y, uint window_size_ms, uint bucket_size_ms,
+  VideoBitrateWidget(OsdPos pos_x, OsdPos pos_y, uint window_size_ms, uint bucket_size_ms,
 					 std::string icon_path, std::string tpl, uint num_args) :
 		IconTplTextWidget(pos_x, pos_y, std::move(icon_path), tpl, num_args),
 		bps(window_size_ms, bucket_size_ms) {
@@ -1716,7 +1758,7 @@ private:
 
 class VideoDecodeLatencyWidget: public IconTplTextWidget {
 public:
-  VideoDecodeLatencyWidget(int pos_x, int pos_y, uint window_size_ms, uint bucket_size_ms,
+  VideoDecodeLatencyWidget(OsdPos pos_x, OsdPos pos_y, uint window_size_ms, uint bucket_size_ms,
 					 std::string icon_path, std::string tpl, uint num_args) :
 		IconTplTextWidget(pos_x, pos_y, std::move(icon_path), tpl, 3),  // 3 args: min/max/avg
 		timing(window_size_ms, bucket_size_ms) {
@@ -1742,7 +1784,7 @@ private:
 
 class GPSWidget: public Widget {
 public:
-	GPSWidget(int pos_x, int pos_y, uint num_args) :
+	GPSWidget(OsdPos pos_x, OsdPos pos_y, uint num_args) :
 		Widget(pos_x, pos_y, num_args) {
 		assert(num_args == 3);
 	}
@@ -1807,7 +1849,7 @@ class BatteryCellWidget: public TplTextWidget {
 public:
     float warn_percentage = 0.2;
 
-    BatteryCellWidget(int pos_x, int pos_y,
+    BatteryCellWidget(OsdPos pos_x, OsdPos pos_y,
                       int critical_voltage_mv, int max_voltage_mv, int num_cells,
                       std::string tpl, uint num_args) :
         TplTextWidget(pos_x, pos_y, tpl, num_args), critical_voltage_mv(critical_voltage_mv),
@@ -1864,19 +1906,19 @@ protected:
 
 class DebugWidget: public Widget {
 public:
-	DebugWidget(int pos_x, int pos_y, uint num_args) :
+	DebugWidget(OsdPos pos_x, OsdPos pos_y, uint num_args) :
 		Widget(pos_x, pos_y, num_args) {}
 
 	void createLvObjects(lv_obj_t* parent, int screen_w, int screen_h) override {
 		int ax = absX(screen_w), ay = absY(screen_h);
 		for (uint i = 0; i < args.size(); i++) {
 			lv_obj_t* label = lv_label_create(parent);
-			lv_obj_set_pos(label, ax, ay + (int)(i * 36));
+			lv_obj_set_pos(label, ax, ay + S(i * 36));
 			lv_obj_set_style_bg_color(label, lv_color_black(), LV_PART_MAIN);
 			lv_obj_set_style_bg_opa(label, LV_OPA_50, LV_PART_MAIN);
 			lv_obj_set_style_border_width(label, 0, LV_PART_MAIN);
-			lv_obj_set_style_radius(label, 4, LV_PART_MAIN);
-			lv_obj_set_style_pad_all(label, 8, LV_PART_MAIN);
+			lv_obj_set_style_radius(label, S(4), LV_PART_MAIN);
+			lv_obj_set_style_pad_all(label, S(8), LV_PART_MAIN);
 			lv_obj_set_style_text_color(label, lv_color_make(255, 50, 50), LV_PART_MAIN);
 			lv_label_set_text(label, "...");
 			lv_labels.push_back(label);
@@ -1910,7 +1952,7 @@ private:
 
 class IconSelectorWidget : public Widget {
 public:
-    IconSelectorWidget(int pos_x, int pos_y,
+    IconSelectorWidget(OsdPos pos_x, OsdPos pos_y,
                        const std::vector<std::pair<std::pair<int, int>, std::filesystem::path>>& ranges_and_icons,
                        const std::filesystem::path& assets_dir)
         : Widget(pos_x, pos_y)
@@ -1955,6 +1997,7 @@ private:
             if (current_path != path) {
                 current_path = path;
                 lv_image_set_src(lv_img, path.c_str());
+                scaleIcon(lv_img);
             }
             lv_obj_clear_flag(lv_img, LV_OBJ_FLAG_HIDDEN);
         } else {
@@ -1987,6 +2030,7 @@ private:
                 if (current_path != path) {
                     current_path = path;
                     lv_image_set_src(lv_img, path.c_str());
+                    scaleIcon(lv_img);
                 }
                 lv_obj_clear_flag(lv_img, LV_OBJ_FLAG_HIDDEN);
                 return;
@@ -2010,7 +2054,7 @@ struct DisplayInfo {
 
 class MspDisplayPortWidget: public Widget {
 public:
-	MspDisplayPortWidget(int pos_x, int pos_y, const std::string& font_path, uint udp_port = 14551)
+	MspDisplayPortWidget(OsdPos pos_x, OsdPos pos_y, const std::string& font_path, uint udp_port = 14551)
 		: Widget(pos_x, pos_y), font_path(font_path), udp_port(udp_port),
 		  // Betaflight/INAV HD DisplayPort grid (matches msposd's current_display_info).
 		  // font_width/height are recomputed from the frame in createLvObjects; the 36x54
@@ -2734,7 +2778,7 @@ private:
 
 class ExternalSurfaceWidget: public Widget {
 public:
-	ExternalSurfaceWidget(int pos_x, int pos_y, std::string shm_name, uint refresh_interval_ms = 16)
+	ExternalSurfaceWidget(OsdPos pos_x, OsdPos pos_y, std::string shm_name, uint refresh_interval_ms = 16)
 		: Widget(pos_x, pos_y), shm_name(shm_name), refresh_interval_ms(refresh_interval_ms) {}
 
 	void createLvObjects(lv_obj_t* parent, int screen_w, int screen_h) override {
@@ -2865,6 +2909,17 @@ static T cfgGet(const json& j, const char* key, T def) {
 	return j.contains(key) ? cfgGet<T>(j, key) : def;
 }
 
+// A widget's x or y (osd_pos.hpp): a number, or e.g. "right-200" / "center-70".
+static OsdPos cfgPos(const json& j, const char* key, bool vertical) {
+	auto it = j.find(key);
+	if (it == j.end()) throw ConfigError(fmt::format("missing '{}'", key));
+	try {
+		return OsdPos::parse(*it, vertical);
+	} catch (const std::invalid_argument& e) {
+		throw ConfigError(fmt::format("'{}': {}", key, e.what()));
+	}
+}
+
 // A number within [lo, hi] (read as a wide type, so a negative value can't wrap
 // into a huge unsigned one).
 template <typename T>
@@ -2940,8 +2995,8 @@ static Widget* buildWidget(const json& widget_j, const std::filesystem::path& as
 	if (!widget_j.is_object()) throw ConfigError("not a JSON object");
 	auto type = cfgGet<std::string>(widget_j, "type");
 	if (isDisabledType(type)) return nullptr;
-	auto x = cfgGet<int>(widget_j, "x");
-	auto y = cfgGet<int>(widget_j, "y");
+	auto x = cfgPos(widget_j, "x", false);
+	auto y = cfgPos(widget_j, "y", true);
 	matchers = buildMatchers(widget_j);
 
 	if (type == "TextWidget") {
@@ -3089,7 +3144,7 @@ public:
 		Widget* widget = nullptr;  // null: disabled, or failed to build (see error)
 		lv_obj_t* root = nullptr;  // full-screen container holding the widget's LVGL objects
 		std::string error;
-		int built_x = 0, built_y = 0;  // the x/y the widget was built with
+		OsdPos built_x, built_y;       // the x/y the widget was built with
 		int dx = 0, dy = 0;            // editor offset of the root, until the next rebuild
 	};
 
@@ -3294,29 +3349,31 @@ public:
 		if (e.root) lv_obj_set_pos(e.root, dx, dy);
 	}
 
-	// Write the offset position into x/y, from the same screen edges as before.
+	// Write the offset position into x/y, counted from the same anchors (and in
+	// the same form) as the JSON has them now.
 	void commitOffset(size_t i) {
 		Entry& e = entries_[i];
 		json& w = config_["widgets"][i];
 		if (!w.is_object() || (!e.dx && !e.dy)) return;
-		int x = intOr(w, "x", 0), y = intOr(w, "y", 0);
-		w["x"] = fromScreen(toScreen(e.built_x, screen_w_) + e.dx, screen_w_, x < 0);
-		w["y"] = fromScreen(toScreen(e.built_y, screen_h_) + e.dy, screen_h_, y < 0);
+		OsdPos x = OsdPos::parseOr(w, "x", false, e.built_x), y = OsdPos::parseOr(w, "y", true, e.built_y);
+		w["x"] = x.at(e.built_x.screen(screen_w_, osdScale()) + e.dx, screen_w_, osdScale()).toJson<json>(false);
+		w["y"] = y.at(e.built_y.screen(screen_h_, osdScale()) + e.dy, screen_h_, osdScale()).toJson<json>(true);
 		dirty_ = true;
 	}
 
-	void setAnchor(size_t i, bool right, bool bottom) {
+	void setAnchor(size_t i, OsdPos::Anchor ax, OsdPos::Anchor ay) {
 		json& w = config_["widgets"][i];
 		if (!w.is_object()) return;
-		w["x"] = fromScreen(toScreen(intOr(w, "x", 0), screen_w_), screen_w_, right);
-		w["y"] = fromScreen(toScreen(intOr(w, "y", 0), screen_h_), screen_h_, bottom);
+		OsdPos x = OsdPos::parseOr(w, "x", false), y = OsdPos::parseOr(w, "y", true);
+		if (x.anchor != ax) w["x"] = x.withAnchor(ax, screen_w_, osdScale()).toJson<json>(false);
+		if (y.anchor != ay) w["y"] = y.withAnchor(ay, screen_h_, osdScale()).toJson<json>(true);
 		dirty_ = true;
 	}
 
 	void anchorPoint(size_t i, int& x, int& y) const {
 		const Entry& e = entries_[i];
-		x = toScreen(e.built_x, screen_w_) + e.dx;
-		y = toScreen(e.built_y, screen_h_) + e.dy;
+		x = e.built_x.screen(screen_w_, osdScale()) + e.dx;
+		y = e.built_y.screen(screen_h_, osdScale()) + e.dy;
 	}
 
 	// Preview widget i (or none: -1) as shown while selected in the editor.
@@ -3358,21 +3415,10 @@ public:
 	void markSaved() { dirty_ = false; }
 
 private:
-	static int intOr(const json& j, const char* key, int def) {
-		if (!j.is_object()) return def;
-		auto it = j.find(key);
-		return it != j.end() && it->is_number() ? it->template get<int>() : def;
-	}
 	static std::string nameOf(const json& j) {
 		if (!j.is_object()) return "?";
 		auto it = j.find("name");
 		return it != j.end() && it->is_string() ? it->template get<std::string>() : "?";
-	}
-
-	// Screen position of a (possibly negative = from the far edge) coordinate, and back.
-	static int toScreen(int v, int size) { return (size + v) % size; }
-	static int fromScreen(int pos, int size, bool far_edge) {
-		return far_edge ? std::min(pos - size, -1) : std::max(pos, 0);
 	}
 
 	static void unionVisible(lv_obj_t* obj, lv_area_t& acc, bool& any) {
@@ -3409,8 +3455,8 @@ private:
 		const json& widget_j = config_["widgets"][i];
 		e.error.clear();
 		e.dx = e.dy = 0;
-		e.built_x = intOr(widget_j, "x", 0);
-		e.built_y = intOr(widget_j, "y", 0);
+		e.built_x = OsdPos::parseOr(widget_j, "x", false);
+		e.built_y = OsdPos::parseOr(widget_j, "y", true);
 
 		e.root = lv_obj_create(cont_);
 		lv_obj_remove_style_all(e.root);
@@ -3485,6 +3531,21 @@ private:
 		replay(entries_[i]);
 		restack();
 	}
+
+public:
+	// The OSD size changed (g_osd_size): the font every label inherits, and every
+	// widget built again at the new scale (keeping the facts seen so far).
+	void resize() {
+		lv_obj_set_style_text_font(cont_, g_osd_size->font, LV_PART_MAIN);
+		for (size_t i = 0; i < entries_.size(); i++) {
+			destroyEntry(entries_[i]);
+			buildEntry(i);
+			replay(entries_[i]);
+		}
+		restack();
+	}
+
+private:
 
 	// Feed a freshly built widget the latest value of each of its facts, so facts
 	// published once (video.width, dvr.recording, ...) don't stay at '?'.
@@ -3620,7 +3681,7 @@ extern "C" void osd_engine_start(lv_obj_t *parent, int screen_w, int screen_h,
 	lv_obj_set_style_radius(osd_cont, 0, LV_PART_MAIN);
 	lv_obj_set_style_pad_all(osd_cont, 0, LV_PART_MAIN);
 	lv_obj_clear_flag(osd_cont, LV_OBJ_FLAG_SCROLLABLE);
-	lv_obj_set_style_text_font(osd_cont, &lv_font_montserrat_20, LV_PART_MAIN);
+	lv_obj_set_style_text_font(osd_cont, g_osd_size->font, LV_PART_MAIN);  // inherited by every label
 
 	Osd *osd = new Osd;
 	osd->init(osd_cont, screen_w, screen_h, config_path ? config_path : "",
@@ -3630,6 +3691,19 @@ extern "C" void osd_engine_start(lv_obj_t *parent, int screen_w, int screen_h,
 	// Start fact processor thread (runs continuously, independent of rendering)
 	std::thread fact_processor(factProcessorLoop);
 	fact_processor.detach();  // Let it run independently
+}
+
+extern "C" bool osd_set_size(const char* name) {
+	for (const OsdSize& size : kOsdSizes) {
+		if (!name || strcmp(name, size.name) != 0) continue;
+		if (g_osd_size != &size) {
+			g_osd_size = &size;
+			if (g_osd) g_osd->resize();
+			spdlog::info("OSD size: {}", size.name);
+		}
+		return true;
+	}
+	return false;
 }
 
 extern "C" void osd_lock(void) { lvgl_mutex.lock(); }
@@ -3712,9 +3786,9 @@ void commitOffset(uint32_t id) {
 	if (i >= 0) g_osd->commitOffset(i);
 }
 
-void setAnchor(uint32_t id, bool right, bool bottom) {
+void setAnchor(uint32_t id, OsdPos::Anchor x, OsdPos::Anchor y) {
 	int i = index(id);
-	if (i >= 0) g_osd->setAnchor(i, right, bottom);
+	if (i >= 0) g_osd->setAnchor(i, x, y);
 }
 
 bool bbox(uint32_t id, lv_area_t& out) {
@@ -3736,6 +3810,8 @@ void screen(int& w, int& h) {
 	w = g_osd ? g_osd->screenW() : 0;
 	h = g_osd ? g_osd->screenH() : 0;
 }
+
+double scale() { return osdScale(); }
 
 std::vector<SeenFact> seen() {
 	std::vector<SeenFact> out;

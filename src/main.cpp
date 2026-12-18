@@ -2484,6 +2484,9 @@ void printHelp() {
     "\n"
     "    --osd-config <file>    - Path to OSD configuration file\n"
     "\n"
+    "    --osd-size <size>      - small, medium (default) or large: the OSD's text, icons and spacing,\n"
+    "                             scaled together (GS > System Settings > Display > OSD Size)\n"
+    "\n"
     "    --osd-refresh <rate>   - Defines the delay between osd refresh (Default: 1000 ms)\n"
     "\n"
     "    --osd-custom-message   - Enables the display of /run/pixelpilot.msg (beta feature, may be removed)\n"
@@ -2798,6 +2801,15 @@ int main(int argc, char **argv)
 	}
 	__OnArgument("--osd-config") {
 		osd_config_path = std::string(__ArgValue);
+		continue;
+	}
+
+	__OnArgument("--osd-size") {
+		// The OSD isn't built yet: this just picks the size. A bad value (a
+		// hand-edited /etc/default/pixelpilot) isn't worth losing the video over.
+		const char* v = __ArgValue;
+		if (!osd_set_size(v))
+			fprintf(stderr, "--osd-size must be small, medium or large, not %s: using medium\n", v);
 		continue;
 	}
 	__OnArgument("--osd-refresh") {

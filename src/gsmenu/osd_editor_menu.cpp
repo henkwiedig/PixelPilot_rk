@@ -398,12 +398,12 @@ static void move_readout(MoveState * m, int step)
     int sw, sh, x, y;
     osd_model::screen(sw, sh);
     osd_model::anchorPoint(m->id, x, y);
-    /* as it will be saved: negative = from the right / bottom edge */
-    if(num(w, "x", 0) < 0) x -= sw;
-    if(num(w, "y", 0) < 0) y -= sh;
+    /* as it will be saved: from the same anchors as now (osd_pos.hpp) */
+    std::string xs = OsdPos::parseOr(w, "x", false).at(x, sw, osd_model::scale()).text(false);
+    std::string ys = OsdPos::parseOr(w, "y", true).at(y, sh, osd_model::scale()).text(true);
     char buf[256];
-    snprintf(buf, sizeof(buf), "%s   x %d  y %d   step %d px\nCenter: done  |  hold center: cancel",
-             str(w, "name").c_str(), x, y, step);
+    snprintf(buf, sizeof(buf), "%s   x %s  y %s   step %d px\nCenter: done  |  hold center: cancel",
+             str(w, "name").c_str(), xs.c_str(), ys.c_str(), step);
     lv_label_set_text(m->readout, buf);
 }
 
@@ -768,8 +768,10 @@ static void add_widget_async(void * p)
     json w = json::object();
     w["name"] = unique_name(t->label);
     w["type"] = t->type;
-    w["x"] = t->movable ? sw / 2 - 100 : 0;
-    w["y"] = t->movable ? sh / 2 : 0;
+    /* near the middle of the screen at any OSD size (x/y are layout pixels) */
+    double sc = osd_model::scale();
+    w["x"] = t->movable ? (int)lround(sw / 2 / sc) - 100 : 0;
+    w["y"] = t->movable ? (int)lround(sh / 2 / sc) : 0;
     json preset = json::parse(t->preset);   /* (not a temporary: items() refers into it) */
     for(auto & [k, v] : preset.items()) w[k] = v;
     uint32_t id = osd_model::insert(w);
@@ -809,11 +811,12 @@ static void on_anchor(void * ctx, const char * value)
 {
     RowCtx * rc = static_cast<RowCtx *>(ctx);
     json w = osd_model::get(rc->id);
-    bool right = num(w, "x", 0) < 0, bottom = num(w, "y", 0) < 0;
-    bool far = strstr(value, "right") || strstr(value, "bottom");
-    if(rc->key == "x") right = far;
-    else               bottom = far;
-    osd_model::setAnchor(rc->id, right, bottom);
+    OsdPos::Anchor ax = OsdPos::parseOr(w, "x", false).anchor, ay = OsdPos::parseOr(w, "y", true).anchor;
+    OsdPos::Anchor a = strstr(value, "center") ? OsdPos::CENTER
+                     : strstr(value, "right") || strstr(value, "bottom") ? OsdPos::FAR : OsdPos::NEAR;
+    if(rc->key == "x") ax = a;
+    else               ay = a;
+    osd_model::setAnchor(rc->id, ax, ay);
     refresh_later();
 }
 
@@ -981,11 +984,10 @@ static void duplicate_async(void * p)
     json w = osd_model::get(id);
     if(w.is_null()) return;
     w["name"] = unique_name(str(w, "name") + " copy");
-    /* 20 px away from the edge each coordinate counts from, so a right/bottom
-     * anchored (negative) one stays negative instead of flipping sides */
-    auto shift = [](int v) { return v < 0 ? v - 20 : v + 20; };
-    w["x"] = shift((int)num(w, "x", 0));
-    w["y"] = shift((int)num(w, "y", 0));
+    /* 20 px away from the edge each coordinate counts from (center: right /
+     * down), so a right/bottom anchored one stays so instead of flipping sides */
+    w["x"] = OsdPos::parseOr(w, "x", false).shifted(20).toJson<json>(false);
+    w["y"] = OsdPos::parseOr(w, "y", true).shifted(20).toJson<json>(true);
     uint32_t copy = osd_model::insert(w, osd_model::index(id) + 1);
     colstack_pop(cs());
     open_widget(copy);
@@ -1020,16 +1022,17 @@ static void build_widget(colstack_t * c, lv_obj_t * body, void * user)
     }, own(row, new RowCtx{id}));
 
     if(!t || t->movable) {
-        int x = (int)num(w, "x", 0), y = (int)num(w, "y", 0);
+        OsdPos x = OsdPos::parseOr(w, "x", false), y = OsdPos::parseOr(w, "y", true);
         row = colstack_add_action(c, body, LV_SYMBOL_SHUFFLE, "Position");
-        colstack_set_row_value(row, ("x " + std::to_string(x) + ", y " + std::to_string(y)).c_str());
+        colstack_set_row_value(row, ("x " + x.text(false) + ", y " + y.text(true)).c_str());
         colstack_set_action(row, [](void * ctx) { move_begin(static_cast<RowCtx *>(ctx)->id); }, own(row, new RowCtx{id}));
 
-        /* x/y count from the left/top edge, or (negative) from the right/bottom
-         * one, which keeps a widget in its corner on other screen sizes */
-        row = colstack_add_dropdown(c, body, NULL, "Horizontal", "from left\nfrom right", x < 0);
+        /* x/y count from the left/top edge, the center, or the right/bottom
+         * edge (osd_pos.hpp), which keeps a widget in its place on other
+         * screen sizes; the options are in OsdPos::Anchor order */
+        row = colstack_add_dropdown(c, body, NULL, "Horizontal", "from left\nfrom center\nfrom right", x.anchor);
         colstack_set_binding(row, on_anchor, own(row, new RowCtx{id, -1, "x"}));
-        row = colstack_add_dropdown(c, body, NULL, "Vertical", "from top\nfrom bottom", y < 0);
+        row = colstack_add_dropdown(c, body, NULL, "Vertical", "from top\nfrom center\nfrom bottom", y.anchor);
         colstack_set_binding(row, on_anchor, own(row, new RowCtx{id, -1, "y"}));
     }
 

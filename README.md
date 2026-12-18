@@ -200,6 +200,20 @@ Typical OSD config looks like:
 
 ```
 
+A widget's `x` / `y` is where it sits on the screen, in pixels:
+
+* a number: `>= 0` counts from the left / top edge, negative from the right / bottom one
+  (`-1` is the last pixel), so `"x": -200` stays 200 px from the right edge on any screen size;
+* or a string `"<anchor>"`, `"<anchor>+N"` or `"<anchor>-N"`, with the anchor `left`, `center` or
+  `right` for `x` and `top`, `center` or `bottom` for `y`: `"x": "right-200", "y": "center-70"`
+  keeps a widget 200 px from the right edge and 70 px above the middle, at 1080p as at 720p.
+  `"right-200"` is the same as `-200`; `center` exists only in this form.
+
+Layouts are written for the medium OSD size. GS > System Settings > Display > OSD Size (or
+`--osd-size small|medium|large`) scales the whole OSD at once: the text font (16 / 20 / 26 px),
+icons, box and chart sizes, and every distance from a widget's anchor, so a layout keeps its
+shape. The flight controller's MSP OSD and full-screen widgets keep their size.
+
 OSD is described as an array of widgets which may subscribe to fact updates (they receive each fact
 update they subscribe to) and those widgets are periodically rendered on the screen (in the order they
 declared in config). So the goal is that widgets would decide how they should be rendered based on
@@ -639,9 +653,10 @@ every change shows at once.
   value next to each. Text widgets get a placeholder for each fact added (`%d`, `%u`, `%.2f`,
   `%s`, `%b`, matching the fact's type); edit the text around it as you like.
 * Position: the menu hides and the arrow keys move the widget (holding a key speeds up).
-  Center (Enter) keeps the position, holding center (or x / Esc) cancels. Negative x/y count
-  from the right/bottom edge, which keeps a widget in its corner on other screen sizes;
-  Horizontal/Vertical switch that without moving the widget.
+  Center (Enter) keeps the position, holding center (or x / Esc) cancels. x/y count from an edge
+  or the center of the screen (see [OSD config](#osd-config)), which keeps a widget in its place
+  on other screen sizes; Horizontal/Vertical (from left / center / right, from top / center /
+  bottom) switch that without moving the widget.
 * Save writes the file (the original is kept once as `<file>.bak`); Revert to saved discards the
   changes. Leaving the editor with unsaved changes asks first.
 

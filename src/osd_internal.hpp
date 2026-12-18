@@ -14,6 +14,7 @@
 #include <vector>
 #include <nlohmann/json.hpp>
 #include "../lvgl/lvgl.h"
+#include "osd_pos.hpp"
 
 namespace osd_model {
 
@@ -50,9 +51,10 @@ int moveZ(uint32_t id, int delta);            // move in draw order; returns the
 void setOffset(uint32_t id, int dx, int dy);
 void getOffset(uint32_t id, int& dx, int& dy);
 void commitOffset(uint32_t id);
-// Re-express x/y from the other screen edge, keeping the widget where it is.
-// Negative x/y count from the right/bottom edge, so they follow the screen size.
-void setAnchor(uint32_t id, bool right, bool bottom);
+// Re-express x/y from another anchor (an edge or the center, osd_pos.hpp),
+// keeping the widget where it is; the anchor keeps it in place on other screen
+// sizes. An axis whose anchor doesn't change is left as it is.
+void setAnchor(uint32_t id, OsdPos::Anchor x, OsdPos::Anchor y);
 // Screen extent of what the widget currently draws (incl. offset); false if
 // nothing is visible (e.g. a hidden DVR indicator).
 bool bbox(uint32_t id, lv_area_t& out);
@@ -63,6 +65,8 @@ void anchorPoint(uint32_t id, int& x, int& y);
 void setPreview(uint32_t id);
 
 void screen(int& w, int& h);
+// The OSD size's scale (osd_set_size): layout pixels x scale = screen pixels.
+double scale();
 std::vector<SeenFact> seen();
 std::string assetsDir();
 std::string configPath();
