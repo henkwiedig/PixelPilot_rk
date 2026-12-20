@@ -21,7 +21,10 @@ namespace {
 // nothing is IP-fragmented on the way to the client.
 constexpr uint32_t kMaxPayload = 1400;
 constexpr uint32_t kRtpHeader = 12;
-constexpr uint8_t kPtH265 = 96;      // as rx sends it (rx/rtp_h265.c)
+// OpenIPC's numbering (Majestic: H.264 96, H.265 97, audio 98), which clients
+// such as PixelPilot for Android go by to tell the codecs apart; rx's own RTP
+// (rx/rtp_h265.c) carries H.265 as 96, which they would decode as H.264.
+constexpr uint8_t kPtH265 = 97;
 constexpr uint8_t kNalFu = 49;       // RFC 7798 fragmentation unit
 // ~0.8 s of a 20 Mbit/s stream: a WiFi client falls behind for that long
 // before anything is dropped.

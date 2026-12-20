@@ -364,6 +364,10 @@ namespace {
         // once a valid target IP is confirmed, to avoid briefly streaming to 127.0.0.1.
         if (!enabled) {
             set_restream_valve_locked(false);
+            // Forget the client: switching on again is then a new start, with
+            // the keyframes its decoder needs. Resumed without them, a client
+            // that reset its decoder in the pause shows nothing.
+            g_restream_target_ip.clear();
         }
     }
 
@@ -447,7 +451,9 @@ namespace {
             std::istringstream iss(line);
             std::string ip, hw_type, flags, hw_address, mask, device;
             if (!(iss >> ip >> hw_type >> flags >> hw_address >> mask >> device)) continue;
-            if (device != "wlan0" && device != "usb0") continue;
+            // USB: the gadget's RNDIS link (Windows) is usb0, its CDC Ethernet
+            // link (Linux, macOS, Android) usb1; only the one in use has peers.
+            if (device != "wlan0" && device.compare(0, 3, "usb") != 0) continue;
             if (flags == "0x0" || hw_address == "00:00:00:00:00:00") continue;
             result.push_back(ip);
         }
