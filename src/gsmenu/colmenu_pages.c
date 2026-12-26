@@ -15,6 +15,7 @@
 #include <strings.h>      /* strcasecmp */
 #include <sys/stat.h>
 #include <time.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "colmenu.h"
 #include "colmenu_pages.h"
@@ -47,6 +48,7 @@ extern float live_colortrans_gain;
 extern float live_colortrans_offset;
 #ifndef USE_SIMULATOR
 extern gamma_lut_controller lut_ctrl;
+extern bool mavlink_dvr_on_arm;              /* main.cpp */
 void dvr_reenc_notify_colortrans(int enabled);
 void drm_set_video_scale(float factor);
 #ifndef USE_SIMULATOR
@@ -823,18 +825,58 @@ static const colmenu_item_t sys_fan_items[] = {
 };
 static const colmenu_page_t sys_fan_page = { "Fan", "gs", "system", sys_fan_items, 2 };
 
-/* System → Head tracking: the goggles' IMU drives a gimbal on the air unit
- * (the board's gs-headtrack, sent over the Artosyn link), so only boards that
- * ship it show this, and only in Artosyn mode. Enabled starts/stops it and
- * keeps the choice over reboots (off by default). With the menu closed, the
- * VRX Pro's BACK button re-centres too (adc_input.cpp). */
+/* System → Head tracking: the goggles' IMU drives a gimbal on the air unit over
+ * the Artosyn link, or channels of the ExpressLRS radio over the ELRS backpack
+ * (the board's gs-headtrack, so only boards that ship it show this, and only in
+ * Artosyn mode). Output starts/stops it and keeps the choice over reboots (off
+ * by default); gsmenu.sh lists the backpack only while that is on. With the
+ * menu closed, the VRX Pro's BACK button re-centres too (adc_input.cpp). */
 static void headtrack_recentre_action(void) { headtrack_recentre(); }
 static const colmenu_item_t sys_headtrack_items[] = {
-    { .kind=COLMENU_SWITCH, .icon=LV_SYMBOL_EYE_OPEN, .label="Enabled",   .param="headtrack" },
+    { .kind=COLMENU_DROPDOWN, .icon=LV_SYMBOL_EYE_OPEN, .label="Output",  .param="headtrack" },
     { .kind=COLMENU_ACTION, .icon=LV_SYMBOL_HOME,     .label="Re-centre", .on_activate=headtrack_recentre_action },
     { .kind=COLMENU_LABEL,  .label="BACK re-centres while the menu is closed" },
 };
 static const colmenu_page_t sys_headtrack_page = { "Head tracking", "gs", "system", sys_headtrack_items, 3 };
+
+/* System → ELRS Backpack: the goggles' WiFi chip listens to the ExpressLRS
+ * radio (the board's gs-backpack, so only boards that ship it show this).
+ * It reports the radio's DVR switch as the armed flag of a MAVLink heartbeat:
+ * pixelpilot.sh adds --mavlink-dvr-on-arm while the backpack is on, on_backpack
+ * does the same for the running PixelPilot. */
+static bool backpack_available(void) { return access("/usr/bin/gs-backpack", X_OK) == 0; }
+static void on_backpack(const char * value)
+{
+#ifndef USE_SIMULATOR
+    mavlink_dvr_on_arm = strcmp(value, "on") == 0;
+#else
+    (void)value;
+#endif
+}
+static void backpack_phrase_done(void * ctx, int rc) { (void)ctx; if(rc == 0) colmenu_rescan(); }
+/* Handed over in a file: a command line would be logged and need quoting. */
+static void backpack_phrase_ok(const char * phrase, void * user)
+{
+    (void)user;
+    int fd = open("/run/backpack.phrase", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if(fd >= 0) {
+        dprintf(fd, "%s\n", phrase);
+        close(fd);
+    }
+    colmenu_exec_cb("gsmenu.sh set gs system backpack_phrase", backpack_phrase_done, NULL);
+}
+static void backpack_phrase_action(void) { colmenu_prompt("ELRS bind phrase", backpack_phrase_ok, NULL); }
+static const colmenu_item_t sys_backpack_items[] = {
+    { .kind=COLMENU_SWITCH, .icon=LV_SYMBOL_WIFI, .label="Enabled", .param="backpack", .on_change=on_backpack,
+      .tip="The DVR switch of your ExpressLRS radio starts and stops the "
+           "recording (needs a TX backpack with DVR Rec set). Normal WiFi is "
+           "off meanwhile. Head tracking can use it too." },
+    { .kind=COLMENU_ACTION, .icon=LV_SYMBOL_EDIT, .label="Bind phrase", .on_activate=backpack_phrase_action,
+      .tip="The bind phrase of your radio's TX backpack, normally your ExpressLRS "
+           "one. The goggles listen to that radio only." },
+    { .kind=COLMENU_VALUE,  .icon=LV_SYMBOL_LIST, .label="Radio",   .param="backpack_radio" },
+};
+static const colmenu_page_t sys_backpack_page = { "ELRS Backpack", "gs", "system", sys_backpack_items, 3 };
 
 /* System → Date & Time: every board has an RTC (rtc0: the VRX Pro's battery-
  * backed HYM8563, the Radxa boards' RK817), so no availability gate. Region/City
@@ -1154,6 +1196,7 @@ static const colmenu_item_t system_items[] = {
     { .kind=COLMENU_SUBMENU, .icon=LV_SYMBOL_REFRESH, .label="Fan",    .sub=&sys_fan_page, .available=gs_fan_available },
     { .kind=COLMENU_SUBMENU, .icon=LV_SYMBOL_EYE_OPEN, .label="Head tracking", .sub=&sys_headtrack_page,
       .mode_mask=COLMENU_MODE_ARTOSYN, .available=headtrack_available },
+    { .kind=COLMENU_SUBMENU, .icon=LV_SYMBOL_WIFI,  .label="ELRS Backpack", .sub=&sys_backpack_page, .available=backpack_available },
 #ifndef USE_SIMULATOR
     { .kind=COLMENU_SUBMENU, .icon=LV_SYMBOL_BELL,  .label="Date & Time", .sub=&sys_datetime_page },
 #endif

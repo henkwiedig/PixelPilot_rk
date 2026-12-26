@@ -7,7 +7,7 @@ extern "C" {
 #endif
 
 /* Head tracking on boards that ship /usr/bin/gs-headtrack (the VRX Pro's
- * IMU -> gimbal on the air unit, sbc-groundstations). gsmenu.sh turns it on
+ * IMU -> gimbal or ELRS radio, sbc-groundstations). gsmenu.sh turns it on
  * and off (get/set gs system headtrack); these two talk to the running
  * tracker directly. */
 
